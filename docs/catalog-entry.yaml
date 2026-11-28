@@ -12,7 +12,7 @@
 
 name: unkernel
 repo: https://github.com/khayyamsaleem/hermes-unkernel-plugin
-sha: PLACEHOLDER_REPLACE_WITH_COMMIT_SHA
+sha: e171b45d933f6e87fc13bd936f5b9cf5db2f4323
 description: >-
   Local, daemonless terminal backend: commands run inside an aarch64 Linux guest booted by unkernel
   (a Linux kernel compiled to WebAssembly) as an unprivileged Node subprocess — no Docker daemon, no
