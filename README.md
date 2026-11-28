@@ -126,6 +126,44 @@ sha256 over 64 MiB 3.2 s, `gzip -9` over 8 MiB 2.3 s, `apk add jq` 6.3 s.
 What it is bad at: `sort` over a million numbers takes 20.6 s, a 2M-int `awk` sum takes 12 to 35 s,
 and anything x86_64 does not run at all.
 
+## Compiled payloads: build outside, mount in
+
+A toolchain install is the slowest thing to do in the guest: Debian 13 took roughly ten minutes to
+unpack Go, gcc and libblkid-dev at emulated speed, and another fifteen went into the first build
+compiling the standard library into `GOCACHE`. Neither cost is necessary when the binary already
+exists elsewhere. `--mount` is a plain host-directory mount, so anything in that directory at boot is
+simply there and the guest only has to run it.
+
+```bash
+mkdir -p /tmp/guest-bin
+docker run --rm --platform linux/arm64 -v "$PWD":/src -v /tmp/guest-bin:/out -w /src debian:13 \
+  sh -c 'apt-get update -qq && apt-get install -y -qq golang-go gcc libblkid-dev pkg-config \
+    && go build -o /out/blkidscan ./cmd/blkidscan'
+
+npx -y unkernel --distro debian --mount /tmp/guest-bin:/tools:ro \
+  --input '{3}/tools/blkidscan /dev/wda\n{1}poweroff\n'
+```
+
+Mounts are fixed at boot, so decide the directory before starting a guest; there is no way to add
+files to a running one. The backend itself offers only `/work`, plus `/data/user` when
+`persistent_disk` is on.
+
+Three things decide whether a mounted binary runs:
+
+- **Architecture.** `linux/arm64`, built in an arm64 container rather than cross-compiled.
+- **ABI.** Build against the guest's distro, as above, or link statically. A binary linked against a
+  newer glibc can fail on symbol versions, and every shared library it needs must exist in the image.
+  The guest carries glibc, libblkid, libcryptsetup and the usual base libraries.
+- **Writability.** Keep `:ro`. Without it the mount is read-write and writes land in the host
+  directory (verified), which is what you want for results and not what you want for a source tree.
+
+That read-write mount is also the cheapest way to get results out of a run: one file per case, read on
+the host afterwards. Scraping the console instead needs a sentinel after every command, because a
+second line typed into the guest is echoed but not executed, and one command that waits on a prompt
+silences the run until its timeout. The CLI takes a `--mount` per directory, so a read-only source
+tree next to a read-write results directory works there. This backend has the single `/work` mount,
+writable only when `workspace_writable` is on, which re-arms dangerous-command approvals.
+
 ## When this is the wrong backend
 
 The guest cannot do everything, so the plugin says so in three places: the environment description the

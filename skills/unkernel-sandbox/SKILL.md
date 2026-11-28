@@ -63,6 +63,14 @@ No Bot Desktop or computer-use inside the guest. Those features follow backends 
 
 - The workspace is mounted at `/work` read-only. Read from there, and write to `/tmp`, `/home/user`,
   or `/data/user` if the persistent disk is on.
+- A mount is how a binary gets in. `--mount DIR:GUEST[:ro]` is fixed at boot, and a prebuilt aarch64
+  payload skips the guest's slowest steps: a toolchain install is about ten minutes at emulated speed
+  and the first Go build another fifteen. Build for `linux/arm64` against the guest's distro, or link
+  statically, since a newer glibc's symbol versions can fail on trixie. Keep `:ro` on a source tree;
+  without it the guest writes straight into that host directory.
+- Prefer a writable mount to the console for results: one file per case, read on the host afterwards.
+  The console wants a sentinel on the same line as each command, because a second line is echoed but
+  not executed, and a single command waiting on a prompt stalls the run until its timeout.
 - `cd` persists between commands and `export` does not, since each command runs in its own subshell
   (that is what stops an `exit` from killing the console). To carry a value forward, write a file or
   prefix the command with `VAR=value`.
