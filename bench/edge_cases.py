@@ -254,16 +254,16 @@ def probe_state_persistence(provider) -> None:
     env = guest(provider)
     try:
         env.ensure_started()
-        env.execute("cd /tmp && echo here > marker")
+        env.execute("cd /tmp")
         r = env.execute("pwd")
         cwd_kept = "/tmp" in r["output"]
-        r = env.execute("export FOO=bar; echo set")
-        r2 = env.execute("echo foo=$FOO")
-        env_kept = "foo=bar" in r2["output"]
         record("cwd persists across commands", "PASS" if cwd_kept else "BUG",
-               f"pwd → {r['output'].strip()[:30]}")
+               f"pwd → {r['output'].strip()[:40]!r} after `cd /tmp` in the previous command")
+
+        env.execute("export FOO=bar")
+        r2 = env.execute("echo foo=$FOO")
         record("exported variables survive between commands",
-               "PASS" if env_kept else "INTERESTING",
+               "PASS" if "foo=bar" in r2["output"] else "INTERESTING",
                "each command runs in its own subshell (so `exit` cannot kill the console), which "
                "means `export` does not persist — unlike Docker, which replays an env snapshot; "
                "use `VAR=x cmd` or write a file",

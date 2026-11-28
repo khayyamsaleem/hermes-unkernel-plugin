@@ -30,6 +30,7 @@ capabilities:
   provides_middleware: []
   requires_env: []
 known_issues:
+  - "Needs plugins.isolation: in_process (Hermes' default) — a plugin backend cannot run under plugins.isolation: host"
   - "aarch64-only guest: x86_64 binaries, Docker images and npm native prebuilds do not run"
   - "No systemd in the guest (PID 1 is unkernel's kw-init)"
-  - "CPU-bound work is ~10x slower than an alpine container"
+  - "CPU-bound work is ~10x slower than an alpine container; opt-in backend, not a daily-driver default"

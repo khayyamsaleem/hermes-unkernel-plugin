@@ -57,10 +57,10 @@ CASES = [
 ]
 
 NET_CASES = [
-    ("apk install jq + use it", "apk add --no-cache jq >/dev/null 2>&1; echo '{\"a\":41+1}' | jq .a", 1),
+    ("apk install jq + use it", "apk add --no-cache jq >/dev/null 2>&1; echo '{\"a\":42}' | jq .a", 1),
     ("apk install python3", "apk add --no-cache python3 >/dev/null 2>&1; python3 -c 'print(6*7)'", 1),
-    ("fetch 1 MB over https", "wget -q -O /tmp/p https://raw.githubusercontent.com/pithings/unkernel/main/README.md"
-                              " && wc -c < /tmp/p", 1),
+    ("fetch a file over https", "wget -q -O /tmp/p https://raw.githubusercontent.com/pithings/unkernel/main/README.md"
+                               " && wc -c < /tmp/p", 1),
     ("python3 2M sum", "python3 -c 'print(sum(range(2000000)))'", 1),
 ]
 
@@ -80,33 +80,37 @@ def run_case(env, name, cmd, iters):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true", help="include cases needing guest network")
+    ap.add_argument("--only-net", action="store_true", help="run only the network cases")
     ap.add_argument("--out", default=os.path.join(HERE, "results-plugin.json"))
     args = ap.parse_args()
 
     results = []
     provider = UnkernelProvider()
-    env = env_for(provider)
-    t0 = time.time()
-    env.ensure_started()
-    boot = round(time.time() - t0, 2)
-    print(f"guest resident after {boot}s\n", flush=True)
+    if not args.only_net:
+        env = env_for(provider)
+        t0 = time.time()
+        env.ensure_started()
+        boot = round(time.time() - t0, 2)
+        print(f"guest resident after {boot}s\n", flush=True)
 
-    for name, cmd, iters in CASES:
-        row = run_case(env, name, cmd, iters)
-        results.append(row)
-        print(f"  {row['median_s']:>8.3f}s  {name:<26} exit={row['exit']}  {row['last_line']}", flush=True)
-
-    if args.all:
-        print("\n  (network on — restarted guest)", flush=True)
+        for name, cmd, iters in CASES:
+            row = run_case(env, name, cmd, iters)
+            results.append(row)
+            print(f"  {row['median_s']:>8.3f}s  {name:<26} exit={row['exit']}  {row['last_line']}", flush=True)
         env.cleanup()
+    else:
+        boot = None
+
+    if args.all or args.only_net:
+        print("\n  (network on — fresh guest)", flush=True)
         env = env_for(provider, network=True)
         env.ensure_started()
         for name, cmd, iters in NET_CASES:
             row = run_case(env, name, cmd, iters)
             results.append(row)
             print(f"  {row['median_s']:>8.3f}s  {name:<26} exit={row['exit']}  {row['last_line']}", flush=True)
+        env.cleanup()
 
-    env.cleanup()
     json.dump({"boot_s": boot, "cases": results}, open(args.out, "w"), indent=1)
     print(f"\nwrote {args.out}")
     return 0

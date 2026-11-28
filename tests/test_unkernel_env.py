@@ -75,3 +75,23 @@ def test_cleanup_is_idempotent(env):
     env.ensure_started()
     env.cleanup()
     env.cleanup()  # must not raise: a raise would skip settling this environment's processes
+
+
+def test_leading_cd_moves_the_tracked_cwd(env):
+    """Hermes' file tools and later commands start where the previous `cd` left the shell."""
+    env.execute("cd /etc && FAKE:out=ok")
+    assert env.cwd == "/etc"
+    env.execute("cd relative && FAKE:out=ok")
+    assert env.cwd == "/etc/relative"
+
+
+def test_failed_command_does_not_move_cwd(env):
+    env.execute("cd /var")
+    env.execute("cd /nope FAKE:code=1")
+    assert env.cwd == "/var"
+
+
+def test_explicit_cwd_argument_wins(env):
+    env.execute("cd /etc")
+    env.execute("pwd", cwd="/srv")
+    assert env.cwd == "/srv"

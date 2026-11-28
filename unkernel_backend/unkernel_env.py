@@ -249,8 +249,19 @@ class UnkernelEnvironment:
             head = head + tail[:at] if at >= 0 else head
             rest = tail[at + len(end):] if at >= 0 else ""
         match = re.match(r"\s*(\d+)", rest)
+        code = int(match.group(1)) if match else 0
         if cwd:
             self.cwd = where
+        elif code == 0:
+            # Track a leading `cd` the way the built-in backends do: Hermes' file tools and later
+            # commands start from the directory the previous command left the shell in.
+            moved = re.match(r"\s*cd\s+(?P<path>[^\s;&|]+)\s*(?:&&|;|\|\||$)", command)
+            if moved:
+                target = moved.group("path").strip("'\"")
+                if target.startswith("/"):
+                    self.cwd = posixpath.normpath(target)
+                elif target and target != "-":
+                    self.cwd = posixpath.normpath(posixpath.join(self.cwd, target))
         output = _clean(head)
         if truncated:
             output += TRUNCATION_NOTE

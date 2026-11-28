@@ -17,9 +17,16 @@ hermes doctor
 ## Requirements
 
 - Hermes Agent `>=0.21.6` (the terminal-environment provider seam).
+- `plugins.isolation: in_process` — Hermes' default. A plugin backend cannot run under
+  `plugins.isolation: host` (the host cannot hand its environment object back to Hermes).
 - Node 22+ so `npx` exists, **or** an installed `unkernel` (`npm i -g unkernel`) — the latter is
   faster and works offline (`hermes plugins config unkernel` → `version: ""`).
 - macOS or Linux. Not tested on Windows.
+
+Selecting it: `hermes config set terminal.backend unkernel`. **`TERMINAL_ENV=unkernel` on its own is
+not enough** — a `terminal.backend` key in `config.yaml` wins over the environment variable
+(`tools/terminal_scope.py`: defaults ← `.env` `TERMINAL_*` ← launch overlay ← `config.yaml`), so an
+env-var-only test silently keeps running on the host.
 
 ## What this gives you
 
@@ -69,8 +76,13 @@ Honest limits:
 - **CPU-bound work is expensive**: ~10× slower than an `alpine` container and ~100× slower than
   native (see Performance).
 - **`export` does not persist** between commands (each runs in its own subshell, which is what stops
-  an `exit` from killing the console). `cd` does persist. Docker replays an env snapshot; this
-  backend does not (yet).
+  an `exit` from killing the console). `cd` **does** persist — a leading `cd` in a command moves the
+  tracked cwd, the way the built-in backends do. Docker replays a full env snapshot; this backend
+  does not (yet).
+- **No background processes and no Bot Desktop.** `terminal(background=true)` and the
+  `computer_use` / browser-follows-the-terminal features need `start_process` / `attach_process` /
+  `stop_process` and an `exec_prefix()`; this environment is duck-typed, so those surfaces are not
+  available in the guest (subclassing `BaseEnvironment` is the follow-up for full parity).
 - **The `--data` disk is root-owned** (upstream): `/data` is mode 755 owned by root, so
   `touch /data/x` fails as the guest user. The backend chowns `/data/user` at boot as a workaround —
   see [docs/UPSTREAM-FINDINGS.md](docs/UPSTREAM-FINDINGS.md).
@@ -95,6 +107,12 @@ Median of 3, seconds. Full method and raw JSON: [bench/RESULTS.md](bench/RESULTS
 
 Two conclusions drive the design: **keep the guest resident** (≈50–60× cheaper per command than
 booting per command) and **do not send CPU-bound work into it**.
+
+What it is good at (resident guest, median): `echo` 0.08 s · 1 MiB write+read 0.17 s ·
+`grep -rl` over 200 files 0.19 s · 200-process fan-out 0.20 s · `seq 1e5 | wc -l` 1.9 s ·
+sha256 of 64 MiB 3.2 s · `gzip -9` 8 MiB 2.3 s · `apk add jq` 6.3 s.
+What it is bad at: `sort` over 1M numbers 20.6 s, a 2M-int `awk` sum 12–35 s, and anything x86_64.
+The full matrix, the adversarial probes and the raw JSON are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Configuration
 
