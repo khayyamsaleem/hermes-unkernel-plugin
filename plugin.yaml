@@ -1,0 +1,82 @@
+name: unkernel
+label: unkernel
+manifest_version: 2
+kind: backend
+version: 0.1.0
+author: khayyamsaleem
+license: MIT
+homepage: https://github.com/khayyamsaleem/hermes-unkernel-plugin
+description: >
+  Local, daemonless terminal backend: the terminal, file and code tools run inside an aarch64
+  Linux guest booted by unkernel (a Linux kernel compiled to WebAssembly) as an unprivileged
+  Node subprocess. No Docker daemon, no VM, no cloud account, no credentials; the guest network
+  is off and the workspace is mounted read-only by default. Select with
+  `hermes config set terminal.backend unkernel`.
+requires_hermes: ">=0.21.6"
+platforms: [linux, macos]
+tags: [terminal, sandbox, wasm, unkernel, local, aarch64, no-docker]
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+capabilities: []
+python_dependencies: []
+config_schema:
+  distro:
+    type: str
+    choices: [alpine, debian, none]
+    default: alpine
+    label: Guest distribution
+    description: >
+      alpine (4 MB image, fastest) or debian (57 MB). Either is aarch64. "none" boots the base
+      busybox shell with no package manager.
+  version:
+    type: str
+    default: "0.2.0-261127-3b71fa5"
+    label: unkernel version
+    description: >
+      npm version pinned into `npx -y unkernel@<version>`. unkernel publishes date-stamped
+      prereleases (this is npm `latest` as of 2026-11-28; the tarball's sha512 integrity is recorded
+      in README.md), so bump it deliberately. Set to "" to use an unkernel already on PATH — faster
+      (no npm resolution) and required offline.
+  mem_mb:
+    type: int
+    default: 1024
+    label: Guest memory (MiB)
+    description: Caps the wasm heap; the guest OOM-kills rather than growing past it.
+  cpus:
+    type: int
+    default: 2
+    label: Guest CPUs
+    description: More than one boots the SMP kernel, each CPU in a Web Worker.
+  network:
+    type: bool
+    default: false
+    label: Guest network
+    description: >
+      Off by default. With it on the guest reaches the internet AND the host's loopback (the
+      documented guest gateway 10.0.2.2 is host 127.0.0.1), so enable it only for workloads such
+      as `apk add` that need it.
+  mount_workspace:
+    type: bool
+    default: true
+    label: Mount the workspace
+    description: Mounts the session workspace at /work inside the guest.
+  workspace_writable:
+    type: bool
+    default: false
+    label: Mount the workspace writable
+    description: >
+      Off by default (read-only). Turning this on also turns Hermes's dangerous-command approvals
+      back on, exactly as Docker does with bind mounts.
+  persistent_disk:
+    type: bool
+    default: false
+    label: Persistent data disk
+    description: >
+      Gives each Hermes task its own 4 GiB data disk under ~/.hermes/sandboxes/unkernel/, so the
+      guest keeps its files across commands and sessions. Off = ephemeral.
+  sandbox_dir:
+    type: str
+    default: "~/.hermes/sandboxes/unkernel"
+    label: Sandbox directory
+    description: Where persistent data disks are kept.

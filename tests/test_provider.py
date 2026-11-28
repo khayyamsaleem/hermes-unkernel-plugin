@@ -1,0 +1,123 @@
+"""Provider-level tests: settings resolution, classification flags, health rows, argv building."""
+
+from __future__ import annotations
+
+import shutil
+
+import pytest
+
+from _helpers import make_env  # noqa: F401
+from unkernel_backend.provider import UnkernelProvider
+from unkernel_backend import provider as provider_module
+from unkernel_backend.unkernel_env import GUEST_WORKSPACE, UnkernelEnvironment
+
+
+def test_identity_and_classification(provider):
+    assert provider.name == "unkernel"
+    assert provider.is_remote is True            # commands do not run on this host
+    assert provider.is_container is True         # own filesystem, container-style path handling
+    assert provider.supports_streams is False    # no exec_prefix: no Bot Desktop inside the guest
+    assert provider.session_isolated_when_nonpersistent is True
+    assert provider.default_cwd == "/home/user"
+    # The model must be told it is on arm64 Linux, not on this Mac.
+    assert "aarch64" in provider.env_description
+    assert "x86_64" in provider.env_description
+
+
+def test_skip_container_guards_follows_mount_rw():
+    """Docker's rule: a read-only sandbox needs no destructive-command prompts, a writable mount does."""
+    def make(**cfg):
+        return UnkernelProvider(get_config=lambda key, default=None, _c=cfg: _c.get(key, default))
+
+    assert make(mount_workspace=True, workspace_writable=False).skip_container_guards is True
+    assert make(mount_workspace=True, workspace_writable=True).skip_container_guards is False
+    assert make(mount_workspace=False, workspace_writable=True).skip_container_guards is True
+
+
+def test_settings_precedence(monkeypatch):
+    """plugin config → terminal.unkernel_* → UNKERNEL_* → default."""
+    monkeypatch.setenv("UNKERNEL_DISTRO", "debian")
+    from_env = UnkernelProvider()
+    assert from_env._cfg("distro") == "debian", "env var layer"
+
+    from_config = UnkernelProvider(get_config=lambda key, default=None: {"distro": "none"}.get(key, default))
+    assert from_config._cfg("distro") == "none", "plugin config beats the env var"
+
+    monkeypatch.delenv("UNKERNEL_DISTRO")
+    assert UnkernelProvider()._cfg("distro") == "alpine", "fallback default"
+
+
+def test_unkernel_command_prefers_path_when_unpinned(monkeypatch):
+    """`version: ""` uses a local install (fast, offline); a pinned version goes through npx."""
+    monkeypatch.setattr(provider_module.shutil, "which",
+                        lambda name: {"unkernel": "/usr/local/bin/unkernel",
+                                      "npx": "/usr/bin/npx"}.get(name))
+    assert provider_module.unkernel_command("") == ["/usr/local/bin/unkernel"]
+    assert provider_module.unkernel_command("0.2.0-261127-3b71fa5") == \
+        ["/usr/bin/npx", "-y", "unkernel@0.2.0-261127-3b71fa5"]
+
+    monkeypatch.setattr(provider_module.shutil, "which", lambda name: None)
+    assert provider_module.unkernel_command("") is None
+    assert provider_module.unkernel_command("1.2.3") is None
+
+
+def test_is_available_and_doctor_rows(provider):
+    assert provider.is_available() is True
+    assert provider.probe()[0] in ("ready", "needs_setup")
+    rows = provider.doctor_checks()
+    assert rows and all(len(r) == 3 for r in rows)
+    labels = " ".join(r[1] for r in rows)
+    assert "runtime" in labels and "image" in labels and "isolation" in labels
+
+
+def test_setup_instructions_name_the_wall(provider):
+    text = " ".join(provider.setup_instructions())
+    assert "aarch64" in text and "network" in text.lower()
+
+
+def test_create_environment_passes_settings(monkeypatch, provider):
+    monkeypatch.setattr(provider_module, "UnkernelEnvironment",
+                        lambda **kw: UnkernelEnvironment(argv=["/bin/true"], cwd="/home/user",
+                                                        timeout=60, task_id=kw["task_id"], **{
+                                                            k: v for k, v in kw.items()
+                                                            if k in ("distro", "mem_mb", "cpus", "network",
+                                                                     "mount_workspace", "workspace_writable",
+                                                                     "persistent_disk", "workspace", "sandbox_dir")}))
+    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t1",
+                                      container_config={"container_cpu": 4, "container_memory": 2048})
+    assert env._cpus == 4 and env._mem_mb == 2048, "container_config overrides the defaults"
+
+
+def test_environment_flags(monkeypatch):
+
+
+    env = make_env(network=False, mount_workspace=True, workspace="/tmp/ws", workspace_writable=False)
+    flags = env._flags()
+    assert "--no-net" in flags
+    assert f"/tmp/ws:{GUEST_WORKSPACE}:ro" in flags
+
+    env = make_env(network=True, mount_workspace=True, workspace="/tmp/ws", workspace_writable=True)
+    flags = env._flags()
+    assert "--no-net" not in flags
+    assert f"/tmp/ws:{GUEST_WORKSPACE}" in flags, "writable mount must not carry :ro"
+
+    env = make_env(persistent_disk=True)
+    assert "--data" in env._flags()
+
+
+def test_host_workspace_cwd_maps_into_the_mount(monkeypatch):
+
+
+    env = make_env(mount_workspace=True, workspace="/Users/me/proj")
+    assert env._guest_path("/Users/me/proj") == GUEST_WORKSPACE
+    assert env._guest_path("/Users/me/proj/src") == f"{GUEST_WORKSPACE}/src"
+    assert env._guest_path("relative") == "/home/user/relative"
+    assert env._guest_path("") == ""
+    # with no mount, host paths are not reachable and must not be silently rewritten
+    env = make_env(mount_workspace=False)
+    assert env._guest_path("/Users/me/proj") == "/Users/me/proj"
+
+
+def test_no_host_filesystem_fast_path():
+    assert UnkernelEnvironment.uses_host_filesystem is False
+    assert UnkernelEnvironment.cleanup_stops_processes is True

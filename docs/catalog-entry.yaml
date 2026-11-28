@@ -1,0 +1,35 @@
+# Catalog entry for `NousResearch/hermes-agent`
+#
+# The catalog is human-reviewed: this file becomes plugin-catalog/unkernel.yaml in a PR to
+# NousResearch/hermes-agent, and its `sha` must be the full 40-character commit SHA of this
+# repository that reviewers should read. Regenerate the pin after every release:
+#
+#   sha=$(git rev-parse HEAD)
+#   sed -i '' "s/^sha: .*/sha: $sha/" docs/catalog-entry.yaml
+#
+# `hermes plugins validate . --install-deps` must pass at that commit (it does as of the first
+# release: 14/14 checks, including the install security scan and the capability-match check).
+
+name: unkernel
+repo: https://github.com/khayyamsaleem/hermes-unkernel-plugin
+sha: PLACEHOLDER_REPLACE_WITH_COMMIT_SHA
+description: >-
+  Local, daemonless terminal backend: commands run inside an aarch64 Linux guest booted by unkernel
+  (a Linux kernel compiled to WebAssembly) as an unprivileged Node subprocess — no Docker daemon, no
+  VM, no cloud account, guest network off and workspace mounted read-only by default.
+maintainer: khayyamsaleem
+tier: community
+category: tools
+requires_hermes: ">=0.21.6"
+version: "0.1.0"
+readme: true
+platforms: [linux, macos]
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
+known_issues:
+  - "aarch64-only guest: x86_64 binaries, Docker images and npm native prebuilds do not run"
+  - "No systemd in the guest (PID 1 is unkernel's kw-init)"
+  - "CPU-bound work is ~10x slower than an alpine container"

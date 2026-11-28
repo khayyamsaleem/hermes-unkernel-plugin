@@ -1,0 +1,14 @@
+[project]
+name = "hermes-unkernel"
+version = "0.1.0"
+description = "unkernel terminal backend for Hermes Agent: an aarch64 Linux guest in WebAssembly, no Docker daemon"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "khayyamsaleem" }]
+requires-python = ">=3.11"
+# No Python dependencies: the backend drives unkernel through `npx`/the `unkernel` CLI you install.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/khayyamsaleem/hermes-unkernel-plugin"
+Upstream = "https://unkernel.dev"
