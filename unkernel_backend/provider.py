@@ -113,9 +113,12 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def env_description(self) -> str:
-        # Reaches the system prompt, so the model knows it has an arm64 Linux box, not this Mac.
+        # Reaches the system prompt, so the model knows it has an arm64 Linux box, not this Mac —
+        # and what to do instead of fighting the guest when the work does not fit it.
         return ("an unkernel guest: Linux (aarch64) inside a WebAssembly kernel, no host filesystem "
-                "access, x86_64 binaries will not run")
+                "access, x86_64 binaries will not run. If a task needs x86_64, systemd, a CPU-heavy "
+                "build or the network, say so and let the user switch terminal.backend "
+                "(docker, modal, daytona, vercel_sandbox, ssh) rather than working around it.")
 
     @property
     def default_cwd(self) -> str:
@@ -176,8 +179,10 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                  else f"Install Node 22+ (for npx) or run `npm i -g unkernel`. {INSTALL_URL}"]
         lines.append("Guest network is OFF by default; `hermes plugins config unkernel` (or "
                      "`terminal.unkernel_network: true`) when commands need apk/apt installs.")
-        lines.append("The guest is aarch64-only: x86_64 binaries, Docker images and systemd "
-                     "services do not run in it.")
+        lines.append("The guest is aarch64-only and has no systemd. For x86_64 payloads, systemd "
+                     "services, CPU-heavy builds or container images, use another backend: "
+                     "`hermes config set terminal.backend docker` (or modal / daytona / "
+                     "vercel_sandbox / ssh), and keep this one for throwaway Linux work.")
         return lines
 
     def post_setup(self) -> None:
@@ -218,9 +223,17 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                            **kwargs: Any) -> UnkernelEnvironment:
         argv = unkernel_command(str(self._cfg("version") or ""))
         if argv is None:
+            if not str(self._cfg("version") or "").strip():
+                raise RuntimeError(
+                    "unkernel_version is empty, which means \"use the `unkernel` binary on PATH\", "
+                    "and there is none. Either install it (`npm i -g unkernel`) or set a pinned "
+                    "version so the backend can run it through npx: "
+                    "`hermes plugins config unkernel` → version, or "
+                    "`hermes config set terminal.unkernel_version 0.2.0-261127-3b71fa5`.")
             raise RuntimeError(
-                "unkernel backend selected but no runtime is available: install Node 22+ so `npx` "
-                f"exists, or `npm i -g unkernel`. {INSTALL_URL}")
+                f"unkernel {self._cfg('version')} needs Node 22+ so `npx` exists, and none was found "
+                f"on PATH. Install Node, or `npm i -g unkernel` and set "
+                f"`terminal.unkernel_version` to \"\" to use that copy. {INSTALL_URL}")
         config = container_config or {}
         mem_mb = config.get("container_memory") or self._int("mem_mb")
         cpus = config.get("container_cpu") or self._int("cpus")

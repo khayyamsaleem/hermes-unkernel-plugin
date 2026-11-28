@@ -11,40 +11,64 @@ metadata:
 
 # Running work in the unkernel guest
 
-This plugin (`terminal.backend: unkernel`) puts the `terminal`, file and `execute_code` tools
-inside a Linux guest booted by [unkernel](https://unkernel.dev) — a real Linux kernel compiled to
-WebAssembly, emulated **aarch64** user space, running as an unprivileged Node process on this
-machine. No Docker daemon, no VM, no cloud account.
+With `terminal.backend: unkernel`, the `terminal`, file and `execute_code` tools run inside a Linux
+guest booted by [unkernel](https://unkernel.dev): a real Linux kernel compiled to WebAssembly with
+emulated aarch64 user space, running here as an unprivileged Node process. There is no Docker daemon,
+no VM and no cloud account.
 
 ## When to reach for it
 
-- A script, package or binary you do not trust and do not want on the host.
+- A script, package or binary you would rather not run on the host.
 - The host has no container runtime available.
-- You want an arm64 Linux box (cross-arch checks, arm64 builds, `apk`/`apt` experiments).
-- A reproducible, throwaway environment: boot takes ~1.8 s and nothing survives unless
-  `persistent_disk` is on.
+- You want an arm64 Linux box for a moment: cross-architecture checks, arm64 builds, `apk` or `apt`
+  experiments.
+- You want a throwaway environment you can afford to lose. Boot takes about 1.8 s and nothing
+  survives unless `persistent_disk` is on.
 
-## When NOT to
+## When not to use it, and where to send the work instead
 
-- **x86_64 payloads.** prebuilt binaries, Docker images, npm native prebuilds and Electron apps
-  will not run: the guest emulates aarch64 only. Switch backends (`terminal.backend: local` or
-  `docker`) for those.
-- **No systemd.** PID 1 is unkernel's `kw-init`; `systemctl`, services and units do not exist.
-- **CPU-heavy work.** Emulated CPU is roughly 10× slower than a container and ~100× slower than
-  this machine. Benchmarking, compilers and long test suites belong on the host.
-- **Anything needing the network** unless it is enabled (`unkernel plugin config` →
-  `network: true`). Off by default, and with it on the guest can also reach the host's loopback.
+If the environment description in your prompt says you are in an unkernel guest and the task needs any
+row below, say so and let the user switch backends rather than improvising a workaround:
+
+| The task needs | Better backend | Switch with |
+|---|---|---|
+| x86_64 binaries, container images, npm native prebuilds | Docker, or the host itself | `hermes config set terminal.backend docker` |
+| systemd units, services, `systemctl` | Docker, Modal, Daytona, Vercel Sandbox, SSH | `hermes config set terminal.backend docker` (or `modal`, and so on) |
+| Serious CPU: builds, compilers, benchmarks, big test suites | Docker, or the host itself | `hermes config set terminal.backend docker` |
+| A cloud sandbox with its own egress policy, or more memory | Modal, Daytona, Vercel Sandbox | `hermes config set terminal.backend modal` (or `daytona`) |
+| A long-lived remote box with your own tooling | SSH | `hermes config set terminal.backend ssh` |
+| Just this machine, no sandbox | local | `hermes config set terminal.backend local` |
+
+The plugin's README has the details.
+
+## What the guest cannot do
+
+No service manager. Neither the Alpine nor the Debian image ships `systemd` or `systemctl`, PID 1
+belongs to unkernel, and cgroup v2 is mounted with only the `pids` controller and no write access.
+Unit management is unavailable, and installing packages will not change that.
+
+No x86_64, by default. The guest emulates aarch64 only, so prebuilt x86_64 binaries, container images
+and npm packages with native prebuilds do not run. There is one escape hatch: a statically linked
+x86_64 binary can be run after installing an emulator in the guest (`qemu-x86_64` from Alpine's
+community repo, which needs the network), and anything dynamically linked still needs x86_64
+libraries that are not there.
+
+No background-process tooling. `terminal(background=true)` is not implemented here, because this
+environment is duck-typed and has no `start_process` or `exec_prefix`. A shell background job
+(`cmd &`) does keep running inside the guest for as long as the guest lives.
+
+No Bot Desktop or computer-use inside the guest. Those features follow backends that expose streams.
 
 ## How to work in it
 
-- The workspace is mounted at `/work` **read-only**. Read files there; write to `/tmp`,
-  `$HOME` (`/home/user`) or `/data/user` (persistent when enabled).
-- `cd` persists between commands; `export` does not (each command runs in its own subshell so
-  `exit` cannot kill the console) — write a file or use `VAR=value cmd`.
-- Installing packages needs the network on: `apk add --no-cache <pkg>` (alpine) or
-  `apt-get install -y <pkg>` (debian).
-- The guest user is `user` (uid 1000). It can elevate to root *inside the guest* without a password —
-  that root is the guest's, never the host's.
-- A command that hangs is killed at the per-command timeout, and the guest is restarted; the next
+- The workspace is mounted at `/work` read-only. Read from there, and write to `/tmp`, `/home/user`,
+  or `/data/user` if the persistent disk is on.
+- `cd` persists between commands and `export` does not, since each command runs in its own subshell
+  (that is what stops an `exit` from killing the console). To carry a value forward, write a file or
+  prefix the command with `VAR=value`.
+- Installing packages needs the network on, and the console runs as `user` (uid 1000), so installs
+  need elevated privileges inside the guest: Alpine's `apk` and Debian's `apt-get` both work that way,
+  and the elevation is passwordless. That root is the guest's, never the host's.
+- A command that hangs is killed at the per-command timeout and the guest is restarted, so the next
   command transparently boots a fresh one.
-- Output floods are capped at 8 MiB with a `[output truncated at 8 MiB]` marker.
+- Output floods are capped at 8 MiB and marked `[output truncated at 8 MiB]`.

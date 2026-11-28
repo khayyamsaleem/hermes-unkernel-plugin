@@ -15,8 +15,8 @@ repo: https://github.com/khayyamsaleem/hermes-unkernel-plugin
 sha: e171b45d933f6e87fc13bd936f5b9cf5db2f4323
 description: >-
   Local, daemonless terminal backend: commands run inside an aarch64 Linux guest booted by unkernel
-  (a Linux kernel compiled to WebAssembly) as an unprivileged Node subprocess — no Docker daemon, no
-  VM, no cloud account, guest network off and workspace mounted read-only by default.
+  (a Linux kernel compiled to WebAssembly) as an unprivileged Node subprocess. No Docker daemon, no
+  VM and no cloud account, with the guest network off and the workspace mounted read-only by default.
 maintainer: khayyamsaleem
 tier: community
 category: tools
@@ -30,7 +30,7 @@ capabilities:
   provides_middleware: []
   requires_env: []
 known_issues:
-  - "Needs plugins.isolation: in_process (Hermes' default) — a plugin backend cannot run under plugins.isolation: host"
+  - "Needs plugins.isolation: in_process (the Hermes default), since a plugin backend cannot run under plugins.isolation: host"
   - "aarch64-only guest: x86_64 binaries, Docker images and npm native prebuilds do not run"
-  - "No systemd in the guest (PID 1 is unkernel's kw-init)"
-  - "CPU-bound work is ~10x slower than an alpine container; opt-in backend, not a daily-driver default"
+  - "No systemd, and none can be added: neither image ships the binary and cgroup v2 is not writable"
+  - "CPU-bound work runs about 10x slower than an alpine container, so this is an opt-in backend rather than a default"
