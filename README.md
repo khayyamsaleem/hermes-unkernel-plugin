@@ -72,8 +72,9 @@ What holds, as far as I can tell:
 - The read-only mount resists writing. `touch /work/x` fails, and so does an elevation attempt with
   `mount -o remount,rw` followed by another write. The host directory comes out untouched.
 - The host canary is unreadable and the host environment is not inherited.
-- A runaway guest stays bounded. `--cpus 2` caps the guest process at about two cores, and an
-  allocation past `mem_mb` is OOM-killed inside the guest rather than panicking the kernel.
+- A runaway guest stays bounded. `--cpus 2` caps the guest process at about two cores, and `mem_mb`
+  holds: the guest never grows past it and the kernel does not panic. Do not wait for a clean `Killed`
+  message though, since a probe expecting one has also seen the command hit its timeout instead.
 - Two environments cannot see each other's files.
 
 What I would not rely on:

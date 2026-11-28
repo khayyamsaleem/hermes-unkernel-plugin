@@ -72,7 +72,7 @@ experiments, meaning anything latency-shaped that must not touch the host, at 0.
 command. Bad at CPU-bound loops, where `sort` and `awk`-heavy work runs 10 to 30 times slower than an
 `alpine` container, and bad at anything x86_64.
 
-## 4. Adversarial probes: 30 run, 26 pass, 4 interesting, 0 bugs
+## 4. Adversarial probes: 30 run, 25 pass, 5 interesting, 0 bugs
 
 `bench/edge_cases.py` exits 1 if anything reports a bug, so it can gate CI. What passed, grouped by
 what each probe pins down:
@@ -81,19 +81,27 @@ what each probe pins down:
 |---|---|
 | Output integrity | a 100k-char single line captured intact; a 30 KB input line intact; no-trailing-newline output; CR/LF handling; UTF-8 including the astral plane |
 | Correctness | emulated `awk` and `sha256sum` byte-identical to the host; guest clock matches the host to the second; `nproc` sees the assigned CPUs |
-| Limits | 300 background processes accepted; ulimits sane (1024 fds soft, 3991 processes) |
+| Limits | 300 background processes accepted |
 | Isolation | host canary unreadable; host home invisible; read-only mount unremountable (`sudo mount -o remount,rw` then a write still fails); cwd maps to `/work`; two environments isolated |
-| Containment | OOM inside a 256 MiB guest kills the process rather than the kernel; a runaway guest stays within its CPU budget and dies with `cleanup()` |
+| Containment | a runaway guest stays within its CPU budget and dies with `cleanup()` |
 | Driver | timeout gives 124 with a working guest afterwards; an interactive command gets `/dev/null`; a 15 MB output flood is capped with the exit code preserved; `cd` persists |
 | CLI | input before the prompt is not lost; the kernel boot log does stream to stdout, so a driver has to strip it |
 
-The four interesting ones, all written up in [../docs/UPSTREAM-FINDINGS.md](../docs/UPSTREAM-FINDINGS.md):
+The five interesting ones, all written up in [../docs/UPSTREAM-FINDINGS.md](../docs/UPSTREAM-FINDINGS.md):
 
 1. `/dev/vsock` survives `--no-net`, which is a channel to the host the flag does not close.
 2. The `--data` disk is root-owned, so `touch /data/x` fails; worked around by chowning `/data/user`
    at boot.
 3. `export` does not persist across commands, because each runs in its own subshell.
-4. `cd` persists but only because the driver tracks it, not because the guest keeps the shell.
+4. Guest ulimits differ from the host's: 3991 processes, and file descriptors at 1024 soft against
+   4096 hard. Sane, but not the host's numbers, so anything sizing itself against `ulimit -n` should
+   read it inside the guest rather than assume.
+5. OOM containment is real but does not always report cleanly. The probe allocates past the 256 MiB
+   cap (`awk` over 40M array entries) and expects the process to be killed with the guest left alive.
+   In the latest run the command instead hit the probe's timeout (`exit=124`) with the guest still
+   alive and load rising from 11.8 to 19.2, where an earlier run reported a plain `Killed`. Either
+   way the kernel does not panic and the host stays intact, but "OOM-killed" is not a message you can
+   depend on seeing.
 
 ## 5. Bugs the harness found in this plugin's own driver
 
