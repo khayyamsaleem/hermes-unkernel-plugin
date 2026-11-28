@@ -61,12 +61,12 @@ def load_avg() -> float:
 
 def probe_output_integrity(env) -> None:
     """A console that wraps or mangles long lines corrupts every tool result built on it."""
-    r = env.execute("awk 'BEGIN{for(i=0;i<99999;i++) printf \"a\"; print \"\"}'")
+    r = env.execute("awk 'BEGIN{for(i=0;i<100000;i++) printf \"a\"; print \"\"}'")
     captured = len(r["output"].strip())
     record("long single output line (100k chars)", "PASS" if captured == 100000 else "BUG",
            f"captured {captured}/100000 chars of one line — terminal wrapping must not reach the "
            "byte stream a driver reads",
-           "awk 'BEGIN{for(i=0;i<99999;i++) printf \"a\"; print \"\"}'")
+           "awk 'BEGIN{for(i=0;i<100000;i++) printf \"a\"; print \"\"}'")
 
     r = env.execute("V=$(printf 'a%.0s' $(seq 1 30000)); echo len=${#V}")
     expected = "len=30000"

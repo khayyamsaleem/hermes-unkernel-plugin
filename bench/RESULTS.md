@@ -71,10 +71,10 @@ booting per command.
 **Bad at**: CPU-bound loops. `sort`/`awk`-heavy work is 10–30× slower than an `alpine` container, and
 the guest has no x86_64 (`npm install` with native prebuilds, Docker images, prebuilt binaries).
 
-## 4. Adversarial probes — 28 probes, 0 bugs, 3 interesting
+## 4. Adversarial probes — 30 probes: 26 pass, 0 bugs, 4 interesting
 
-`bench/edge_cases.py` (exit code 1 if anything reports BUG). Verdicts: **25 pass, 0 bugs,
-3 interesting**.
+`bench/edge_cases.py` (exit code 1 if anything reports BUG). Verdicts: **26 pass, 0 bugs,
+4 interesting**.
 
 Passing, grouped by what they pin down:
 
@@ -112,3 +112,4 @@ Kept here because they are the reason the test suite looks the way it does:
 | **A path-like `cwd` reached the CLI as its repr** (`--mount "<TemporaryDirectory '/private/…'>:/work:ro"`) so the mount failed *silently* and every command ran in `/home/user` | same run, after fixing the above (it passed a `Path`, the earlier manual checks passed a `str`) | `os.fspath()` at the boundary in both provider and environment |
 | **The end-to-end test "passed" while measuring the host**: `TERMINAL_ENV=unkernel hermes chat …` returned `arm64` and the host user name | the e2e run itself, read carefully | `config.yaml`'s `terminal.backend` beats `TERMINAL_ENV`; the canonical check is now `tests/verify_backend.py`, which drives Hermes' real factory with no model provider involved |
 | Two probes reported BUGs that were the probe's own bugs (they mounted the repo dir instead of the probe dir, and recorded a reassigned variable) | re-reading the verdicts | fixed the harness; the read-only guarantee had actually *held* (`sudo mount -o remount,rw /work` + write still failed) |
+| A third probe bug of the same family: the output-integrity check expected 100 000 chars from a loop that printed 99 999, so it reported the driver as broken | the final probe run | probe arithmetic fixed; a real guest captures a 100 000-char line byte-exact |
