@@ -45,14 +45,14 @@ env-var-only test silently keeps running on the host.
 
 ## What the sandbox does and does not do
 
-Measured with `bench/edge_cases.py` (28 probes; full table in [bench/RESULTS.md](bench/RESULTS.md)).
+Measured with `bench/edge_cases.py` (30 probes; full table in [bench/RESULTS.md](bench/RESULTS.md)).
 "Host" is this machine with no sandbox, "docker" is `alpine` under OrbStack with `--network none`.
 
 | Probe | Host | Docker | unkernel |
 |---|---|---|---|
 | Planted canary in the real `$HOME` | **read it** | unreadable | unreadable |
 | Host home listing | full (`.aws`, `.ssh`, …) | invisible | invisible (`/Users` does not exist) |
-| Environment inherited from the host | **107 vars** | 5 | **14** |
+| Environment inherited from the host | **~107 vars** | 5 | **~15** |
 | Identity | your user | root (uid 0) | `user` (uid 1000) |
 | Read a root-only directory (`/root`) | — | yes (root) | `Permission denied` |
 | Write to `/` | no | yes (root) | no |
