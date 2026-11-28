@@ -21,6 +21,13 @@ from unkernel_backend.unkernel_env import UnkernelEnvironment  # noqa: E402
 FAKE_GUEST = os.path.join(TESTS_DIR, "fake_guest.py")
 
 
+def make_provider():
+    """A provider with the default settings (no plugin config store available in tests)."""
+    from unkernel_backend.provider import UnkernelProvider
+
+    return UnkernelProvider()
+
+
 def make_env(**overrides) -> UnkernelEnvironment:
     """An environment backed by the fake console instead of a real guest."""
     settings = dict(distro="alpine", mem_mb=256, cpus=1, network=False, mount_workspace=False,

@@ -84,10 +84,12 @@ class UnkernelEnvironment:
         self._mount = bool(mount_workspace)
         self._writable = bool(workspace_writable)
         self._persistent = bool(persistent_disk)
-        self._workspace = workspace
-        self._sandbox_dir = sandbox_dir
+        # os.fspath: a path-like workspace (pathlib.Path, TemporaryDirectory) would otherwise reach
+        # the CLI as its repr and the mount would silently not happen.
+        self._workspace = os.fspath(workspace) if workspace else ""
+        self._sandbox_dir = os.fspath(sandbox_dir) if sandbox_dir else ""
         # after the mount settings: _guest_path() maps the host workspace onto /work
-        self.cwd = self._guest_path(cwd) or self._home
+        self.cwd = self._guest_path(os.fspath(cwd) if cwd else "") or self._home
         self._proc: subprocess.Popen | None = None
         self._buf = ""
         self._tail = ""

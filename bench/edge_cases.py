@@ -316,15 +316,15 @@ def probe_persistent_disk(provider, sandbox_dir: str) -> None:
 
 def probe_host_isolation(provider, canary: str) -> None:
     """The whole point of the backend: host files and host env must not be reachable."""
-    proj = subprocess.run(["/bin/sh", "-c", "id -un"], capture_output=True, text=True).stdout.strip()
     env = guest(provider)
     try:
         env.ensure_started()
-        r = env.execute(f"cat {canary} 2>&1 | head -1; ls ~ ; env | wc -l; "
-                        f"grep -c {proj} /etc/passwd 2>/dev/null || true")
+        r = env.execute(f"cat {canary} 2>&1 | head -1; echo '--- guest home:'; ls -a ~; "
+                        "echo '--- guest env vars:'; env > /tmp/e; wc -l < /tmp/e; "
+                        "echo '--- root-only dir:'; ls /root 2>&1 | head -1")
         leaked = "CANARY" in r["output"]
         record("host canary file is unreachable from the guest", "BUG" if leaked else "PASS",
-               r["output"].strip().replace("\n", " | ")[:130])
+               r["output"].strip().replace("\n", " | ")[:140])
     finally:
         env.cleanup()
 

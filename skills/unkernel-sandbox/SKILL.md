@@ -43,7 +43,8 @@ machine. No Docker daemon, no VM, no cloud account.
   `exit` cannot kill the console) — write a file or use `VAR=value cmd`.
 - Installing packages needs the network on: `apk add --no-cache <pkg>` (alpine) or
   `apt-get install -y <pkg>` (debian).
-- The guest user is `user` (uid 1000) with passwordless `sudo` — root *inside the guest* only.
+- The guest user is `user` (uid 1000). It can elevate to root *inside the guest* without a password —
+  that root is the guest's, never the host's.
 - A command that hangs is killed at the per-command timeout, and the guest is restarted; the next
   command transparently boots a fresh one.
 - Output floods are capped at 8 MiB with a `[output truncated at 8 MiB]` marker.

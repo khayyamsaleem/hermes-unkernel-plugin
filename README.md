@@ -54,7 +54,7 @@ Measured with `bench/edge_cases.py` (28 probes; full table in [bench/RESULTS.md]
 | Host home listing | full (`.aws`, `.ssh`, …) | invisible | invisible (`/Users` does not exist) |
 | Environment inherited from the host | **107 vars** | 5 | **14** |
 | Identity | your user | root (uid 0) | `user` (uid 1000) |
-| `/etc/shadow` | — | readable (root) | `Permission denied` |
+| Read a root-only directory (`/root`) | — | yes (root) | `Permission denied` |
 | Write to `/` | no | yes (root) | no |
 | Network | internet + localhost | none | none with `--no-net` |
 | Guest → host loopback | — | — | **reachable when the network is on**: the documented gateway `10.0.2.2` *is* host `127.0.0.1` (verified by fetching a host-bound server) |
@@ -147,11 +147,22 @@ in the environment.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install pytest
-HERMES_AGENT_REPO=~/.hermes/hermes-agent .venv/bin/python -m pytest -q     # 20 unit tests, no guest
-HERMES_AGENT_REPO=~/.hermes/hermes-agent .venv/bin/python bench/edge_cases.py   # 28 adversarial probes
-HERMES_AGENT_REPO=~/.hermes/hermes-agent .venv/bin/python bench/measure.py --all  # use-case matrix
-hermes plugins validate .        # the catalog admission gate
+export HERMES_AGENT_REPO=~/.hermes/hermes-agent
+
+.venv/bin/python -m pytest -q                    # 24 tests: protocol + provider + integration
+UNKERNEL_RUN_INTEGRATION=1 .venv/bin/python -m pytest -q tests/test_hermes_integration.py
+./bench/e2e.sh                                   # 13 checks through Hermes' real factory + a real guest
+.venv/bin/python bench/edge_cases.py             # 30 adversarial probes (exit 1 on any BUG)
+.venv/bin/python bench/measure.py --all          # the use-case matrix
+hermes plugins validate .                        # the catalog admission gate
 ```
+
+`bench/e2e.sh` is the canonical end-to-end: it registers the provider in
+`agent.terminal_env_registry`, builds the environment through
+`tools.terminal_tool_backends._create_environment` — the same factory the terminal tool calls — and
+runs a command in a real guest, asserting the guest's `aarch64`/`user` answers and that the session
+directory is mounted read-only at `/work`. No model provider is involved, so it is deterministic
+(and it is what caught the two mount bugs listed in `bench/RESULTS.md`).
 
 The unit tests drive a fake guest console (`tests/fake_guest.py`) that reproduces the three
 behaviours that make unkernel non-obvious — a prompt with no trailing newline, the tty echo, and

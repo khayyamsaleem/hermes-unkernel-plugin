@@ -229,11 +229,18 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             distro = image
         else:
             distro = str(self._cfg("distro") or "alpine")
+        # Core passes the session's working directory as `cwd`; that is the directory the model
+        # means by "here", so mount *it* (read-only) rather than the plugin process's own cwd.
+        # `host_cwd` is not forwarded to plugin backends, so `cwd` is the only signal available.
+        # os.fspath first: core can hand us a path-like (pathlib.Path, TemporaryDirectory), whose
+        # f-string is its repr — that silently produced an unmountable `--mount` argument.
+        cwd = os.fspath(cwd) if cwd else ""
+        mount_source = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
         return UnkernelEnvironment(
             argv=argv, cwd=cwd, timeout=timeout, task_id=task_id,
             distro=distro, mem_mb=int(mem_mb), cpus=int(cpus), network=self._bool("network"),
             mount_workspace=self._bool("mount_workspace"),
             workspace_writable=self._bool("workspace_writable"),
-            persistent_disk=persistent, workspace=os.getcwd(),
+            persistent_disk=persistent, workspace=mount_source,
             sandbox_dir=os.path.expanduser(str(self._cfg("sandbox_dir") or DEFAULT_SANDBOX_DIR)),
         )

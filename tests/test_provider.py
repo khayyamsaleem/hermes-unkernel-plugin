@@ -88,9 +88,23 @@ def test_create_environment_passes_settings(monkeypatch, provider):
     assert env._cpus == 4 and env._mem_mb == 2048, "container_config overrides the defaults"
 
 
-def test_environment_flags(monkeypatch):
+def test_pathlike_cwd_does_not_leak_its_repr(provider, tmp_path):
+    """Core can pass a path-like cwd (pathlib.Path, TemporaryDirectory); its f-string is a repr.
+
+    A repr in the --mount argument makes unkernel mount nothing, silently, and every command then
+    runs in /home/user with no workspace — which is exactly how this was found.
+    """
+    import pathlib
+    env = provider.create_environment(cwd=tmp_path, timeout=60, task_id="t2")   # tmp_path is a Path
+    assert isinstance(env._workspace, str)
+    assert "TemporaryDirectory" not in " ".join(env._flags())
+    assert "PosixPath" not in " ".join(env._flags())
+    assert f"{tmp_path}:{GUEST_WORKSPACE}:ro" in env._flags() or \
+           f"{pathlib.Path(tmp_path)}:{GUEST_WORKSPACE}:ro" in env._flags()
+    assert env.cwd == GUEST_WORKSPACE
 
 
+def test_environment_flags():
     env = make_env(network=False, mount_workspace=True, workspace="/tmp/ws", workspace_writable=False)
     flags = env._flags()
     assert "--no-net" in flags
