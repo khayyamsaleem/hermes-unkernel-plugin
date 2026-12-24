@@ -21,6 +21,15 @@ provides_middleware: []
 capabilities: []
 python_dependencies: []
 config_schema:
+  driver:
+    type: str
+    choices: [sdk, cli]
+    default: sdk
+    label: Guest driver
+    description: >
+      "sdk" (default) drives unkernel through its JavaScript SDK (structured vm.exec, concurrent
+      vm.spawn for long-lived processes, and loopback-blocking / egress-filtered networking).
+      "cli" falls back to the legacy console-scraping driver.
   distro:
     type: str
     choices: [alpine, debian, none]
@@ -53,9 +62,29 @@ config_schema:
     default: false
     label: Guest network
     description: >
-      Off by default. Turn it on and the guest reaches both the internet and the host's loopback
-      (the documented guest gateway 10.0.2.2 is host 127.0.0.1), so turning this on also keeps
-      Hermes's dangerous-command approvals on. Enable it only for work like `apk add` that needs it.
+      Off by default. Under driver: sdk, host loopback (10.0.2.2 / 127.0.0.0/8) and private/metadata
+      IPs remain blocked unless explicitly enabled below.
+  allow_host_loopback:
+    type: bool
+    default: false
+    label: Allow host loopback
+    description: >
+      Off by default (driver: sdk). When enabled alongside network: true, the guest can reach host
+      127.0.0.1 via 10.0.2.2, and Hermes keeps dangerous-command approvals on.
+  allow_private_net:
+    type: bool
+    default: false
+    label: Allow private/LAN IPs
+    description: >
+      Off by default (driver: sdk). Blocks RFC1918 and CGNAT destinations from the guest when
+      network: true. Link-local/metadata (169.254.0.0/16) is always blocked.
+  allowed_hosts:
+    type: str
+    default: ""
+    label: Allowed egress hosts
+    description: >
+      Optional comma-separated hostname allowlist (driver: sdk, when network: true), e.g.
+      "dl-cdn.alpinelinux.org,*.debian.org,pypi.org". Empty allows any public host.
   mount_workspace:
     type: bool
     default: true

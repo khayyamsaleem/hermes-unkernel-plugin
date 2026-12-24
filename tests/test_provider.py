@@ -32,8 +32,11 @@ def test_skip_container_guards_follows_mount_rw_and_network():
     assert make(mount_workspace=True, workspace_writable=False, network=False).skip_container_guards is True
     assert make(mount_workspace=True, workspace_writable=True, network=False).skip_container_guards is False
     assert make(mount_workspace=False, workspace_writable=True, network=False).skip_container_guards is True
-    assert make(mount_workspace=True, workspace_writable=False, network=True).skip_container_guards is False
-    assert make(mount_workspace=False, workspace_writable=False, network=True).skip_container_guards is False
+    # CLI driver exposes host loopback (10.0.2.2) whenever network=True; SDK driver blocks it by default.
+    assert make(driver="cli", mount_workspace=True, workspace_writable=False, network=True).skip_container_guards is False
+    assert make(driver="cli", mount_workspace=False, workspace_writable=False, network=True).skip_container_guards is False
+    assert make(driver="sdk", mount_workspace=True, workspace_writable=False, network=True, allow_host_loopback=False).skip_container_guards is True
+    assert make(driver="sdk", mount_workspace=True, workspace_writable=False, network=True, allow_host_loopback=True).skip_container_guards is False
 
 
 def test_settings_precedence(monkeypatch):
@@ -78,6 +81,11 @@ def test_setup_instructions_name_the_wall(provider):
 
 
 def test_create_environment_passes_settings(monkeypatch, provider):
+    cli_provider = UnkernelProvider(
+        get_config=lambda key, default=None: {
+            "driver": "cli", "distro": "alpine", "version": "9.9.9", "mem_mb": 512, "cpus": 2,
+        }.get(key, default)
+    )
     monkeypatch.setattr(provider_module, "UnkernelEnvironment",
                         lambda **kw: UnkernelEnvironment(argv=["/bin/true"], cwd="/home/user",
                                                         timeout=60, task_id=kw["task_id"], **{
@@ -85,25 +93,31 @@ def test_create_environment_passes_settings(monkeypatch, provider):
                                                             if k in ("distro", "mem_mb", "cpus", "network",
                                                                      "mount_workspace", "workspace_writable",
                                                                      "persistent_disk", "workspace", "sandbox_dir")}))
-    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t1",
-                                      container_config={"container_cpu": 4, "container_memory": 2048})
+    env = cli_provider.create_environment(cwd="/home/user", timeout=60, task_id="t1",
+                                          container_config={"container_cpu": 4, "container_memory": 2048})
     assert env._cpus == 4 and env._mem_mb == 2048, "container_config overrides the defaults"
+
+    sdk_env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t1",
+                                          container_config={"container_cpu": 4, "container_memory": 2048})
+    assert sdk_env._cpus == 4 and sdk_env._mem_mb == 2048
 
 
 def test_pathlike_cwd_does_not_leak_its_repr(provider, tmp_path):
-    """Core can pass a path-like cwd (pathlib.Path, TemporaryDirectory); its f-string is a repr.
-
-    A repr in the --mount argument makes unkernel mount nothing, silently, and every command then
-    runs in /home/user with no workspace — which is exactly how this was found.
-    """
+    """Core can pass a path-like cwd (pathlib.Path, TemporaryDirectory); its f-string is a repr."""
     import pathlib
     env = provider.create_environment(cwd=tmp_path, timeout=60, task_id="t2")   # tmp_path is a Path
     assert isinstance(env._workspace, str)
-    assert "TemporaryDirectory" not in " ".join(env._flags())
-    assert "PosixPath" not in " ".join(env._flags())
-    assert f"{tmp_path}:{GUEST_WORKSPACE}:ro" in env._flags() or \
-           f"{pathlib.Path(tmp_path)}:{GUEST_WORKSPACE}:ro" in env._flags()
+    payload = env._boot_payload()
+    assert "TemporaryDirectory" not in payload["workspace"]
+    assert "PosixPath" not in payload["workspace"]
+    assert payload["workspace"] == str(pathlib.Path(tmp_path))
     assert env.cwd == GUEST_WORKSPACE
+
+    cli_provider = UnkernelProvider(
+        get_config=lambda key, default=None: {"driver": "cli", "version": "9.9.9"}.get(key, default)
+    )
+    cli_env = cli_provider.create_environment(cwd=tmp_path, timeout=60, task_id="t2")
+    assert f"{pathlib.Path(tmp_path)}:{GUEST_WORKSPACE}:ro" in cli_env._flags()
 
 
 def test_environment_flags():
@@ -156,21 +170,19 @@ def test_sandbox_dir_resolves_per_call_from_active_profile(monkeypatch, tmp_path
     tok_a = hermes_constants.set_hermes_home_override(profile_a)
     try:
         env_a = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
-        flags_a = env_a._flags()
+        disk_a = env_a._boot_payload()["data_path"]
     finally:
         hermes_constants.reset_hermes_home_override(tok_a)
 
     tok_b = hermes_constants.set_hermes_home_override(profile_b)
     try:
         env_b = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
-        flags_b = env_b._flags()
+        disk_b = env_b._boot_payload()["data_path"]
     finally:
         hermes_constants.reset_hermes_home_override(tok_b)
 
     assert env_a._sandbox_dir == str(profile_a / "sandboxes" / "unkernel")
     assert env_b._sandbox_dir == str(profile_b / "sandboxes" / "unkernel")
-    disk_a = flags_a[flags_a.index("--data") + 1]
-    disk_b = flags_b[flags_b.index("--data") + 1]
     assert disk_a == os.path.join(str(profile_a / "sandboxes" / "unkernel"), "default.img")
     assert disk_b == os.path.join(str(profile_b / "sandboxes" / "unkernel"), "default.img")
     assert disk_a != disk_b
@@ -190,7 +202,6 @@ def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch,
         }.get(key, default)
     )
     env = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="../escape/task")
-    flags = env._flags()
-    disk = flags[flags.index("--data") + 1]
+    disk = env._boot_payload()["data_path"]
     assert os.path.dirname(disk) == str(custom)
     assert ".." not in os.path.basename(disk)

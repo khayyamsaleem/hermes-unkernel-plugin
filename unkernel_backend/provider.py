@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
+from .sdk_env import BRIDGE_SCRIPT, UnkernelSdkEnvironment
 from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment, child_env
 
 logger = logging.getLogger(__name__)
@@ -23,11 +24,15 @@ DEFAULT_VERSION = "0.2.0-261127-3b71fa5"
 #: Settings a user may set (plugin-scoped via `hermes plugins config unkernel`, `terminal.unkernel_*`
 #: in config.yaml, or `UNKERNEL_*` in the environment). Declared in plugin.yaml's config_schema.
 _SETTINGS = {
+    "driver": "sdk",
     "distro": "alpine",
     "version": DEFAULT_VERSION,
     "mem_mb": 1024,
     "cpus": 2,
     "network": False,
+    "allow_host_loopback": False,
+    "allow_private_net": False,
+    "allowed_hosts": "",
     "mount_workspace": True,
     "workspace_writable": False,
     "persistent_disk": False,
@@ -58,6 +63,19 @@ def unkernel_command(version: str) -> Optional[list[str]]:
         return [exe] if exe else None
     npx = shutil.which("npx")
     return [npx, "-y", f"unkernel@{version}"] if npx else None
+
+
+def sdk_bridge_command(version: str) -> Optional[list[str]]:
+    """The argv that launches ``sdk_bridge.mjs`` with the pinned or PATH-installed ``unkernel`` SDK."""
+    node = shutil.which("node")
+    if not version:
+        if not node or not shutil.which("unkernel"):
+            return None
+        return [node, BRIDGE_SCRIPT]
+    npx = shutil.which("npx")
+    if not npx:
+        return None
+    return [npx, "-y", "-p", f"unkernel@{version}", "--", node or "node", BRIDGE_SCRIPT]
 
 
 class UnkernelProvider(TerminalEnvironmentProvider):
@@ -139,13 +157,17 @@ class UnkernelProvider(TerminalEnvironmentProvider):
     def skip_container_guards(self) -> bool:
         """Disposable only while isolated from host writes and host loopback.
 
-        A read-only, offline guest cannot damage host files or reach host loopback services, so
-        approval prompts are pure noise there; the moment a writable mount or the guest network is
-        enabled (guest gateway ``10.0.2.2`` reaches host ``127.0.0.1``), dangerous-command approvals
-        stay on.
+        Under ``driver: sdk`` (the default), ``allow_host_loopback: false`` blocks ``10.0.2.2``
+        and ``127.0.0.0/8`` in both ``NetStack`` and the filtered ``NetBackend``. Approvals stay
+        on whenever a writable workspace mount is configured, when ``driver: cli`` runs with
+        ``network: true``, or when ``allow_host_loopback: true`` is enabled.
         """
         writable_mount = self._bool("mount_workspace") and self._bool("workspace_writable")
-        return not (writable_mount or self._bool("network"))
+        driver = str(self._cfg("driver") or "sdk").strip().lower()
+        loopback_reachable = self._bool("network") and (
+            driver != "sdk" or self._bool("allow_host_loopback")
+        )
+        return not (writable_mount or loopback_reachable)
 
     @property
     def strip_env_keys(self) -> frozenset:
@@ -266,6 +288,22 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         configured_sandbox_dir = str(self._cfg("sandbox_dir") or "").strip()
         sandbox_dir = (os.path.expanduser(configured_sandbox_dir) if configured_sandbox_dir
                        else default_sandbox_dir())
+        driver = str(self._cfg("driver") or "sdk").strip().lower()
+        if driver == "sdk":
+            bridge_argv = sdk_bridge_command(str(self._cfg("version") or ""))
+            if bridge_argv is not None:
+                return UnkernelSdkEnvironment(
+                    bridge_argv=bridge_argv, cwd=cwd, timeout=timeout, task_id=task_id,
+                    distro=distro, mem_mb=int(mem_mb), cpus=int(cpus),
+                    network=self._bool("network"),
+                    allow_host_loopback=self._bool("allow_host_loopback"),
+                    allow_private_net=self._bool("allow_private_net"),
+                    allowed_hosts=str(self._cfg("allowed_hosts") or ""),
+                    mount_workspace=self._bool("mount_workspace"),
+                    workspace_writable=self._bool("workspace_writable"),
+                    persistent_disk=persistent, workspace=mount_source,
+                    sandbox_dir=sandbox_dir,
+                )
         return UnkernelEnvironment(
             argv=argv, cwd=cwd, timeout=timeout, task_id=task_id,
             distro=distro, mem_mb=int(mem_mb), cpus=int(cpus), network=self._bool("network"),

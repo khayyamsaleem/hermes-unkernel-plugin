@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 
 from .provider import BACKEND_NAME, DEFAULT_VERSION, UnkernelProvider
+from .sdk_env import UnkernelSdkEnvironment
 from .unkernel_env import DEFAULT_GUEST_HOME, GUEST_WORKSPACE, UnkernelEnvironment
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ __all__ = [
     "GUEST_WORKSPACE",
     "UnkernelEnvironment",
     "UnkernelProvider",
+    "UnkernelSdkEnvironment",
     "register",
 ]
 
