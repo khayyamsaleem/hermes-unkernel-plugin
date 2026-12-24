@@ -23,12 +23,11 @@ python_dependencies: []
 config_schema:
   distro:
     type: str
-    choices: [alpine, debian, none]
     default: alpine
-    label: Guest distribution
+    label: Guest distribution or image
     description: >
-      alpine (4 MB image, fastest) or debian (57 MB). Either is aarch64. "none" boots the base
-      busybox shell with no package manager.
+      "alpine" (4 MB image, fastest), "debian" (57 MB), "none" (base busybox shell), or a custom
+      local .erofs/.ext4 image path or http(s):// Range URL.
   version:
     type: str
     default: "0.2.0-261127-3b71fa5"
@@ -68,6 +67,21 @@ config_schema:
     description: >
       Off by default (read-only). Turning this on also turns Hermes's dangerous-command approvals
       back on, exactly as Docker does with bind mounts.
+  extra_mounts:
+    type: str
+    default: ""
+    label: Extra host mounts
+    description: >
+      Optional comma- or newline-separated HOSTDIR:/guest/path[:ro|:rw] entries (repeatable
+      --mount flags), e.g. "/tmp/guest-bin:/tools:ro". Any non-:ro extra mount keeps Hermes's
+      dangerous-command approvals on.
+  extra_disks:
+    type: str
+    default: ""
+    label: Extra block disks
+    description: >
+      Optional comma- or newline-separated local ext4 image paths or http(s):// URLs (optional :ro
+      suffix), attached via repeatable --disk flags.
   persistent_disk:
     type: bool
     default: false
@@ -76,6 +90,27 @@ config_schema:
       Gives each Hermes task its own 4 GiB data disk under the active profile's
       sandboxes/unkernel/ directory (or sandbox_dir if set), so the guest keeps its files across
       commands and sessions. Off = ephemeral.
+  disk_snapshot:
+    type: bool
+    default: false
+    label: Copy-on-write disk snapshot
+    description: >
+      Passes --snapshot so writes to --data / --disk images stay in memory and are discarded on
+      exit. Useful for booting clean ephemeral sandboxes from a pre-warmed base data disk.
+  restore_snapshot:
+    type: str
+    default: ""
+    label: Restore VM snapshot
+    description: >
+      Optional path to a saved unkernel VM snapshot file (--restore FILE) to resume a warmed guest
+      instead of cold-booting.
+  disable_vsock:
+    type: bool
+    default: false
+    label: Disable /dev/vsock
+    description: >
+      Passes --no-vsock when no host mounts are configured, closing the AF_VSOCK host channel for
+      strict airgapped runs. Ignored if mount_workspace or extra_mounts is enabled.
   sandbox_dir:
     type: str
     default: ""

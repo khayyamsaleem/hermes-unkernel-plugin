@@ -10,7 +10,13 @@ from typing import Any, Callable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
-from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment, child_env
+from .unkernel_env import (
+    DEFAULT_GUEST_HOME,
+    UnkernelEnvironment,
+    child_env,
+    parse_list_setting,
+    parse_mount_spec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +36,12 @@ _SETTINGS = {
     "network": False,
     "mount_workspace": True,
     "workspace_writable": False,
+    "extra_mounts": "",
+    "extra_disks": "",
     "persistent_disk": False,
+    "disk_snapshot": False,
+    "restore_snapshot": "",
+    "disable_vsock": False,
     "sandbox_dir": "",
 }
 
@@ -135,16 +146,26 @@ class UnkernelProvider(TerminalEnvironmentProvider):
     def default_cwd(self) -> str:
         return DEFAULT_GUEST_HOME
 
+    def _has_writable_extra_mount(self) -> bool:
+        for spec in parse_list_setting(self._cfg("extra_mounts")):
+            try:
+                _, _, read_only = parse_mount_spec(spec)
+            except ValueError:
+                return True  # fail closed on malformed mount specs
+            if not read_only:
+                return True
+        return False
+
     @property
     def skip_container_guards(self) -> bool:
         """Disposable only while isolated from host writes and host loopback.
 
         A read-only, offline guest cannot damage host files or reach host loopback services, so
-        approval prompts are pure noise there; the moment a writable mount or the guest network is
-        enabled (guest gateway ``10.0.2.2`` reaches host ``127.0.0.1``), dangerous-command approvals
-        stay on.
+        approval prompts are pure noise there; the moment a writable workspace mount, a writable
+        extra mount, or the guest network is enabled (guest gateway ``10.0.2.2`` reaches host
+        ``127.0.0.1``), dangerous-command approvals stay on.
         """
-        writable_mount = self._bool("mount_workspace") and self._bool("workspace_writable")
+        writable_mount = (self._bool("mount_workspace") and self._bool("workspace_writable")) or self._has_writable_extra_mount()
         return not (writable_mount or self._bool("network"))
 
     @property
@@ -273,4 +294,9 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             workspace_writable=self._bool("workspace_writable"),
             persistent_disk=persistent, workspace=mount_source,
             sandbox_dir=sandbox_dir,
+            disk_snapshot=self._bool("disk_snapshot"),
+            restore_snapshot=str(self._cfg("restore_snapshot") or ""),
+            extra_mounts=self._cfg("extra_mounts") or "",
+            extra_disks=self._cfg("extra_disks") or "",
+            disable_vsock=self._bool("disable_vsock"),
         )

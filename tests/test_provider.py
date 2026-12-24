@@ -194,3 +194,60 @@ def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch,
     disk = flags[flags.index("--data") + 1]
     assert os.path.dirname(disk) == str(custom)
     assert ".." not in os.path.basename(disk)
+
+
+def test_extra_mounts_and_writable_guard(tmp_path):
+    def make(**cfg):
+        return UnkernelProvider(get_config=lambda key, default=None, _c=cfg: _c.get(key, default))
+
+    # Read-only extra mount keeps skip_container_guards=True
+    ro = make(mount_workspace=True, workspace_writable=False, extra_mounts=f"{tmp_path}:/tools:ro")
+    assert ro.skip_container_guards is True
+
+    # Writable extra mount (omitted :ro or explicit :rw) re-arms approvals
+    rw_implicit = make(mount_workspace=True, workspace_writable=False, extra_mounts=f"{tmp_path}:/out")
+    assert rw_implicit.skip_container_guards is False
+    rw_explicit = make(mount_workspace=True, workspace_writable=False, extra_mounts=f"{tmp_path}:/out:rw")
+    assert rw_explicit.skip_container_guards is False
+
+    # Malformed spec fails closed
+    bad = make(mount_workspace=True, workspace_writable=False, extra_mounts="not-a-mount")
+    assert bad.skip_container_guards is False
+
+
+def test_flags_snapshots_custom_distro_extra_mounts_disks_and_novsock(tmp_path):
+    tools = tmp_path / "tools"
+    out = tmp_path / "out"
+    tools.mkdir()
+    out.mkdir()
+    env = make_env(
+        distro=str(tmp_path / "custom.erofs"),
+        mount_workspace=True,
+        workspace=str(tmp_path),
+        extra_mounts=f"{tools}:/tools:ro, {out}:/out",
+        extra_disks=f"{tmp_path / 'a.ext4'}:ro\nhttps://example.com/b.ext4",
+        persistent_disk=True,
+        disk_snapshot=True,
+        sandbox_dir=str(tmp_path / "disks"),
+    )
+    flags = env._flags()
+    assert "--distro" in flags and flags[flags.index("--distro") + 1] == str(tmp_path / "custom.erofs")
+    assert f"{tools}:/tools:ro" in flags
+    assert f"{out}:/out" in flags
+    assert f"{tmp_path / 'a.ext4'}:ro" in flags
+    assert "https://example.com/b.ext4" in flags
+    assert "--snapshot" in flags
+    assert "--data" in flags
+
+    # --restore omits --mem and --distro so the snapshot's settings apply
+    restored = make_env(restore_snapshot=str(tmp_path / "vm.snap"))
+    rflags = restored._flags()
+    assert "--restore" in rflags and rflags[rflags.index("--restore") + 1] == str(tmp_path / "vm.snap")
+    assert "--mem" not in rflags
+    assert "--distro" not in rflags
+
+    # --no-vsock emitted only when no host mounts are active
+    airgap = make_env(mount_workspace=False, disable_vsock=True)
+    assert "--no-vsock" in airgap._flags()
+    mounted = make_env(mount_workspace=True, workspace=str(tmp_path), disable_vsock=True)
+    assert "--no-vsock" not in mounted._flags()

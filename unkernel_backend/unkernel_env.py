@@ -104,6 +104,41 @@ def _safe_disk_id(task_id: str) -> str:
     return cleaned or "default"
 
 
+def parse_list_setting(raw: object) -> list[str]:
+    """Accept a YAML list or a comma/newline-separated string and return clean non-empty items."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return [part.strip() for part in re.split(r"[\n,]+", str(raw)) if part.strip()]
+
+
+def parse_mount_spec(spec: str) -> tuple[str, str, bool]:
+    """Parse ``HOSTDIR:GUESTPATH[:ro|:rw]`` into ``(host_dir, guest_path, read_only)``.
+
+    Matches unkernel's CLI syntax: ``:ro`` is read-only; ``:rw`` or omitted is read-write.
+    """
+    m = re.match(r"^(.+?):(/[^:]*)(?::(ro|rw))?$", spec.strip())
+    if not m:
+        raise ValueError(
+            f"invalid extra_mounts entry {spec!r}; expected HOSTDIR:/guest/path[:ro|:rw]"
+        )
+    host_dir = os.path.expanduser(m.group(1))
+    guest_path = m.group(2)
+    read_only = m.group(3) == "ro"
+    return host_dir, guest_path, read_only
+
+
+def normalize_disk_spec(spec: str) -> str:
+    """Normalize a ``--disk`` spec (``FILE[:ro]`` or ``URL[:ro]``), expanding ``~`` on local paths."""
+    text = spec.strip()
+    ro = text.endswith(":ro")
+    base = text[:-3] if ro else text
+    if not re.match(r"^https?://", base):
+        base = os.path.expanduser(base)
+    return f"{base}:ro" if ro else base
+
+
 def _clean(text: str) -> str:
     """Drop boot/launcher noise and terminal padding; keep the command's own output verbatim."""
     out = []
@@ -129,7 +164,8 @@ class UnkernelEnvironment:
 
     def __init__(self, *, argv, cwd, timeout, task_id, distro, mem_mb, cpus, network,
                  mount_workspace, workspace_writable, persistent_disk, workspace,
-                 sandbox_dir, **_ignored):
+                 sandbox_dir, disk_snapshot=False, restore_snapshot="",
+                 extra_mounts=(), extra_disks=(), disable_vsock=False, **_ignored):
         self._argv = list(argv)
         self._home = DEFAULT_GUEST_HOME
         self.timeout = int(timeout or 120)
@@ -141,6 +177,11 @@ class UnkernelEnvironment:
         self._mount = bool(mount_workspace)
         self._writable = bool(workspace_writable)
         self._persistent = bool(persistent_disk)
+        self._disk_snapshot = bool(disk_snapshot)
+        self._restore_snapshot = os.path.expanduser(str(restore_snapshot or "").strip())
+        self._extra_mounts = [parse_mount_spec(s) for s in parse_list_setting(extra_mounts)]
+        self._extra_disks = [normalize_disk_spec(s) for s in parse_list_setting(extra_disks)]
+        self._disable_vsock = bool(disable_vsock)
         # os.fspath: a path-like workspace (pathlib.Path, TemporaryDirectory) would otherwise reach
         # the CLI as its repr and the mount would silently not happen.
         self._workspace = os.fspath(workspace) if workspace else ""
@@ -168,12 +209,33 @@ class UnkernelEnvironment:
         return posixpath.join(self._home, path)
 
     def _flags(self) -> list[str]:
-        flags = ["--distro", self._distro, "--mem", str(self._mem_mb), "--cpus", str(self._cpus)]
+        flags: list[str] = []
+        if self._restore_snapshot:
+            # Snapshot carries memory size and distro; omit --mem/--distro so restore matches it.
+            flags += ["--restore", self._restore_snapshot]
+        else:
+            distro_val = self._distro
+            if distro_val and not re.match(r"^https?://", distro_val) and distro_val not in ("alpine", "debian", "none"):
+                distro_val = os.path.expanduser(distro_val)
+            flags += ["--distro", distro_val, "--mem", str(self._mem_mb), "--cpus", str(self._cpus)]
         if not self._network:
             flags.append("--no-net")  # also cuts the guest's route to the host's loopback
+        has_mounts = bool(self._mount or self._extra_mounts)
+        if self._disable_vsock:
+            if has_mounts:
+                logger.warning("unkernel: disable_vsock ignored because host mounts require vsock")
+            else:
+                flags.append("--no-vsock")
         if self._mount:
             mode = "" if self._writable else ":ro"
             flags += ["--mount", f"{self._workspace}:{GUEST_WORKSPACE}{mode}"]
+        for host_dir, guest_path, read_only in self._extra_mounts:
+            mode = ":ro" if read_only else ""
+            flags += ["--mount", f"{host_dir}:{guest_path}{mode}"]
+        for disk_spec in self._extra_disks:
+            flags += ["--disk", disk_spec]
+        if self._disk_snapshot:
+            flags.append("--snapshot")
         if self._persistent:
             if not self._sandbox_dir:
                 raise ValueError("persistent_disk=True requires a non-empty sandbox_dir")
@@ -187,7 +249,7 @@ class UnkernelEnvironment:
         if self._proc is not None and self._proc.poll() is None:
             return
         logger.info("unkernel: booting guest (%s, %s MiB, %s CPUs, network=%s, mount=%s%s)",
-                    self._distro, self._mem_mb, self._cpus, self._network,
+                    self._restore_snapshot or self._distro, self._mem_mb, self._cpus, self._network,
                     GUEST_WORKSPACE if self._mount else "none", "" if self._writable else " ro")
         self._proc = subprocess.Popen(
             [*self._argv, *self._flags()],
@@ -197,6 +259,14 @@ class UnkernelEnvironment:
         )
         self._buf, self._tail, self._truncated = "", "", False
         threading.Thread(target=self._pump, daemon=True).start()
+        if self._restore_snapshot:
+            # A restored VM is already past boot; nudge stdin to elicit a fresh shell prompt.
+            time.sleep(0.3)
+            try:
+                self._proc.stdin.write(b"\n")
+                self._proc.stdin.flush()
+            except OSError:
+                pass
         if not self._wait_for(PROMPT, READY_TIMEOUT):
             boot = _clean(self._buf)[-600:]
             self._kill()
@@ -204,14 +274,15 @@ class UnkernelEnvironment:
                 "unkernel guest did not reach a shell prompt within "
                 f"{READY_TIMEOUT:.0f}s (distro image download or boot failure). Last output:\n{boot}"
             )
-        if self._mount:
+        mount_targets = ([GUEST_WORKSPACE] if self._mount else []) + [gp for _, gp, _ in self._extra_mounts]
+        if mount_targets:
             # unkernel mounts 9p host shares asynchronously around when the shell prompt appears.
+            checks = " && ".join(f"[ -d {shlex.quote(p)} ]" for p in mount_targets)
             self._run(
-                f"i=0; while [ ! -d {shlex.quote(GUEST_WORKSPACE)} ] && [ $i -lt 50 ]; "
-                "do sleep 0.1; i=$((i+1)); done",
+                f"i=0; while ! ( {checks} ) && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done",
                 timeout=10,
             )
-        if self._persistent:
+        if self._persistent and not self._restore_snapshot:
             # The --data disk is mounted at /data mode 755 owned by root, so the guest user cannot
             # write it (verified upstream: `touch /data/x` → Permission denied). Make the guest its
             # own durable directory once per boot, through the passwordless sudo the images carry.
