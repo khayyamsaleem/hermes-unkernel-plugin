@@ -10,6 +10,8 @@ from __future__ import annotations
 import time
 
 from _helpers import make_env
+from unkernel_backend import unkernel_env as env_module
+from unkernel_backend.unkernel_env import child_env
 
 
 def test_boots_to_prompt_without_newline(env):
@@ -95,3 +97,61 @@ def test_explicit_cwd_argument_wins(env):
     env.execute("cd /etc")
     env.execute("pwd", cwd="/srv")
     assert env.cwd == "/srv"
+
+
+def test_child_env_is_minimal_and_drops_secrets():
+    """The Node/npx child gets only PATH/HOME/locale/cache/proxy vars, never Hermes's secrets."""
+    source = {
+        "PATH": "/usr/local/bin:/usr/bin",
+        "HOME": "/Users/tester",
+        "TMPDIR": "/tmp",
+        "LANG": "en_US.UTF-8",
+        "HTTPS_PROXY": "http://proxy.local:8080",
+        "NO_PROXY": "localhost",
+        "NPM_CONFIG_CACHE": "/tmp/npm-cache",
+        "npm_config_cache": "/tmp/npm-cache",
+        "UNKERNEL_CACHE_DIR": "/tmp/unkernel-cache",
+        # Must never leak to the child process:
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "GH_TOKEN": "ghp_secret",
+        "NPM_TOKEN": "npm_secret",
+        "NODE_AUTH_TOKEN": "node_secret",
+        "npm_config__authToken": "npm_cfg_secret",
+        "AWS_SECRET_ACCESS_KEY": "aws_secret",
+    }
+    filtered = child_env(source)
+    for keep in ("PATH", "HOME", "TMPDIR", "LANG", "HTTPS_PROXY", "NO_PROXY",
+                 "NPM_CONFIG_CACHE", "npm_config_cache", "UNKERNEL_CACHE_DIR"):
+        assert filtered[keep] == source[keep]
+    for drop in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN", "NPM_TOKEN",
+                 "NODE_AUTH_TOKEN", "npm_config__authToken", "AWS_SECRET_ACCESS_KEY"):
+        assert drop not in filtered
+
+
+def test_ensure_started_passes_minimal_env_to_popen(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-must-not-leak")
+    monkeypatch.setenv("NPM_TOKEN", "npm-must-not-leak")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.local:8080")
+
+    captured = {}
+
+    class _StopLaunch(RuntimeError):
+        pass
+
+    def fake_popen(argv, **kwargs):
+        captured["env"] = kwargs.get("env")
+        raise _StopLaunch()
+
+    monkeypatch.setattr(env_module.subprocess, "Popen", fake_popen)
+    env = make_env()
+    try:
+        env.ensure_started()
+    except _StopLaunch:
+        pass
+
+    assert isinstance(captured.get("env"), dict)
+    assert "PATH" in captured["env"]
+    assert captured["env"].get("HTTPS_PROXY") == "http://proxy.local:8080"
+    assert "OPENAI_API_KEY" not in captured["env"]
+    assert "NPM_TOKEN" not in captured["env"]

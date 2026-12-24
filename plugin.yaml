@@ -54,8 +54,8 @@ config_schema:
     label: Guest network
     description: >
       Off by default. Turn it on and the guest reaches both the internet and the host's loopback
-      (the documented guest gateway 10.0.2.2 is host 127.0.0.1), so enable it only for work like
-      `apk add` that needs it.
+      (the documented guest gateway 10.0.2.2 is host 127.0.0.1), so turning this on also keeps
+      Hermes's dangerous-command approvals on. Enable it only for work like `apk add` that needs it.
   mount_workspace:
     type: bool
     default: true
@@ -73,10 +73,13 @@ config_schema:
     default: false
     label: Persistent data disk
     description: >
-      Gives each Hermes task its own 4 GiB data disk under ~/.hermes/sandboxes/unkernel/, so the
-      guest keeps its files across commands and sessions. Off = ephemeral.
+      Gives each Hermes task its own 4 GiB data disk under the active profile's
+      sandboxes/unkernel/ directory (or sandbox_dir if set), so the guest keeps its files across
+      commands and sessions. Off = ephemeral.
   sandbox_dir:
     type: str
-    default: "~/.hermes/sandboxes/unkernel"
+    default: ""
     label: Sandbox directory
-    description: Where persistent data disks are kept.
+    description: >
+      Where persistent data disks are kept. Empty (default) resolves per call from the active
+      Hermes profile (<hermes_home>/sandboxes/unkernel).

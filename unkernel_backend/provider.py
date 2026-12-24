@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
-from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment
+from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment, child_env
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,6 @@ INSTALL_URL = "https://unkernel.dev"
 #: unkernel publishes date-stamped prereleases (npm `latest` = 0.2.0-261127-3b71fa5), so a pinned
 #: version is a dated string. Bump it deliberately; `version: ""` uses whatever is on PATH instead.
 DEFAULT_VERSION = "0.2.0-261127-3b71fa5"
-DEFAULT_SANDBOX_DIR = "~/.hermes/sandboxes/unkernel"
 
 #: Settings a user may set (plugin-scoped via `hermes plugins config unkernel`, `terminal.unkernel_*`
 #: in config.yaml, or `UNKERNEL_*` in the environment). Declared in plugin.yaml's config_schema.
@@ -32,8 +31,20 @@ _SETTINGS = {
     "mount_workspace": True,
     "workspace_writable": False,
     "persistent_disk": False,
-    "sandbox_dir": DEFAULT_SANDBOX_DIR,
+    "sandbox_dir": "",
 }
+
+
+def default_sandbox_dir() -> str:
+    """Resolve the default persistent-disk directory per call from the active Hermes profile."""
+    try:
+        import hermes_constants
+        return str(hermes_constants.get_hermes_home() / "sandboxes" / "unkernel")
+    except Exception:
+        hermes_home = os.environ.get("HERMES_HOME", "").strip()
+        if hermes_home:
+            return os.path.join(os.path.expanduser(hermes_home), "sandboxes", "unkernel")
+        return os.path.expanduser("~/.hermes/sandboxes/unkernel")
 
 
 def unkernel_command(version: str) -> Optional[list[str]]:
@@ -126,13 +137,15 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def skip_container_guards(self) -> bool:
-        """Disposable only while no *writable* host path is mounted — Docker's rule.
+        """Disposable only while isolated from host writes and host loopback.
 
-        A read-only mount cannot be damaged by a destructive command, so the approval prompts are
-        pure noise there; the moment a mount is writable, the guest can write host files and the
-        dangerous-command approvals stay on.
+        A read-only, offline guest cannot damage host files or reach host loopback services, so
+        approval prompts are pure noise there; the moment a writable mount or the guest network is
+        enabled (guest gateway ``10.0.2.2`` reaches host ``127.0.0.1``), dangerous-command approvals
+        stay on.
         """
-        return not (self._bool("mount_workspace") and self._bool("workspace_writable"))
+        writable_mount = self._bool("mount_workspace") and self._bool("workspace_writable")
+        return not (writable_mount or self._bool("network"))
 
     @property
     def strip_env_keys(self) -> frozenset:
@@ -158,7 +171,8 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         if os.path.basename(argv[0]) == "npx":
             try:
                 probe = subprocess.run([argv[0], "--version"], capture_output=True, text=True,
-                                       timeout=20, stdin=subprocess.DEVNULL, check=False)
+                                       timeout=20, stdin=subprocess.DEVNULL, env=child_env(),
+                                       check=False)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logger.error("unkernel backend selected but `npx --version` failed (%s)", exc)
                 return False
@@ -196,7 +210,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             subprocess.run([*argv, "--distro", distro, "--timeout", "180",
                             "--input", "{2}echo ready\\n{1}poweroff\\n"],
                            capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
-                           check=False)
+                           env=child_env(), check=False)
         except Exception as exc:  # never fail setup because the mirror is slow
             logger.warning("unkernel: image pre-fetch skipped (%s)", exc)
 
@@ -249,11 +263,14 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         # f-string is its repr — that silently produced an unmountable `--mount` argument.
         cwd = os.fspath(cwd) if cwd else ""
         mount_source = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+        configured_sandbox_dir = str(self._cfg("sandbox_dir") or "").strip()
+        sandbox_dir = (os.path.expanduser(configured_sandbox_dir) if configured_sandbox_dir
+                       else default_sandbox_dir())
         return UnkernelEnvironment(
             argv=argv, cwd=cwd, timeout=timeout, task_id=task_id,
             distro=distro, mem_mb=int(mem_mb), cpus=int(cpus), network=self._bool("network"),
             mount_workspace=self._bool("mount_workspace"),
             workspace_writable=self._bool("workspace_writable"),
             persistent_disk=persistent, workspace=mount_source,
-            sandbox_dir=os.path.expanduser(str(self._cfg("sandbox_dir") or DEFAULT_SANDBOX_DIR)),
+            sandbox_dir=sandbox_dir,
         )

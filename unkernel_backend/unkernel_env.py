@@ -19,6 +19,7 @@ Three things about driving unkernel's console are not obvious and are handled he
 from __future__ import annotations
 
 import atexit
+from collections.abc import Mapping
 import logging
 import os
 import posixpath
@@ -45,6 +46,62 @@ TRUNCATION_NOTE = "\n[output truncated at 8 MiB]"
 
 #: Kernel log lines (`[  0.123456] …`) and the launcher's own `[host] …` chatter are not output.
 _NOISE = re.compile(r"^(\[\s*\d+\.\d+\]|\[host\])\s")
+
+#: Explicit allowlist for the Node/npx child process so Hermes's API keys and auth tokens never
+#: enter the subprocess environment.
+_CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "UNKERNEL_CACHE_DIR",
+    # Proxy / TLS settings needed when npx fetches unkernel or unkernel fetches a guest image.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    # npm cache / registry / proxy settings (never auth tokens).
+    "NPM_CONFIG_CACHE",
+    "npm_config_cache",
+    "NPM_CONFIG_REGISTRY",
+    "npm_config_registry",
+    "NPM_CONFIG_PROXY",
+    "npm_config_proxy",
+    "NPM_CONFIG_HTTPS_PROXY",
+    "npm_config_https_proxy",
+    "NPM_CONFIG_CAFILE",
+    "npm_config_cafile",
+    "NPM_CONFIG_OFFLINE",
+    "npm_config_offline",
+    "NPM_CONFIG_PREFER_OFFLINE",
+    "npm_config_prefer_offline",
+})
+
+
+def child_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Minimal environment for the Node/npx child: PATH, HOME, locale, and npm cache/proxy vars."""
+    env = os.environ if source is None else source
+    return {k: v for k, v in env.items() if k in _CHILD_ENV_ALLOWLIST}
+
+
+def _safe_disk_id(task_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id or "default")).strip(".")
+    return cleaned or "default"
 
 
 def _clean(text: str) -> str:
@@ -118,8 +175,10 @@ class UnkernelEnvironment:
             mode = "" if self._writable else ":ro"
             flags += ["--mount", f"{self._workspace}:{GUEST_WORKSPACE}{mode}"]
         if self._persistent:
+            if not self._sandbox_dir:
+                raise ValueError("persistent_disk=True requires a non-empty sandbox_dir")
             os.makedirs(self._sandbox_dir, exist_ok=True)
-            flags += ["--data", os.path.join(self._sandbox_dir, f"{self.task_id}.img")]
+            flags += ["--data", os.path.join(self._sandbox_dir, f"{_safe_disk_id(self.task_id)}.img")]
         return flags
 
     # ---- lifecycle -------------------------------------------------------
@@ -133,6 +192,7 @@ class UnkernelEnvironment:
         self._proc = subprocess.Popen(
             [*self._argv, *self._flags()],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=child_env(),
             bufsize=0,  # binary pipes; the console is read with os.read (see _pump)
         )
         self._buf, self._tail, self._truncated = "", "", False
@@ -143,6 +203,13 @@ class UnkernelEnvironment:
             raise RuntimeError(
                 "unkernel guest did not reach a shell prompt within "
                 f"{READY_TIMEOUT:.0f}s (distro image download or boot failure). Last output:\n{boot}"
+            )
+        if self._mount:
+            # unkernel mounts 9p host shares asynchronously around when the shell prompt appears.
+            self._run(
+                f"i=0; while [ ! -d {shlex.quote(GUEST_WORKSPACE)} ] && [ $i -lt 50 ]; "
+                "do sleep 0.1; i=$((i+1)); done",
+                timeout=10,
             )
         if self._persistent:
             # The --data disk is mounted at /data mode 755 owned by root, so the guest user cannot

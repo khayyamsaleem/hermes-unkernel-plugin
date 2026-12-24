@@ -24,14 +24,16 @@ def test_identity_and_classification(provider):
     assert "x86_64" in provider.env_description
 
 
-def test_skip_container_guards_follows_mount_rw():
-    """Docker's rule: a read-only sandbox needs no destructive-command prompts, a writable mount does."""
+def test_skip_container_guards_follows_mount_rw_and_network():
+    """Approvals are skipped only while isolated from host writes and host loopback."""
     def make(**cfg):
         return UnkernelProvider(get_config=lambda key, default=None, _c=cfg: _c.get(key, default))
 
-    assert make(mount_workspace=True, workspace_writable=False).skip_container_guards is True
-    assert make(mount_workspace=True, workspace_writable=True).skip_container_guards is False
-    assert make(mount_workspace=False, workspace_writable=True).skip_container_guards is True
+    assert make(mount_workspace=True, workspace_writable=False, network=False).skip_container_guards is True
+    assert make(mount_workspace=True, workspace_writable=True, network=False).skip_container_guards is False
+    assert make(mount_workspace=False, workspace_writable=True, network=False).skip_container_guards is True
+    assert make(mount_workspace=True, workspace_writable=False, network=True).skip_container_guards is False
+    assert make(mount_workspace=False, workspace_writable=False, network=True).skip_container_guards is False
 
 
 def test_settings_precedence(monkeypatch):
@@ -135,3 +137,60 @@ def test_host_workspace_cwd_maps_into_the_mount(monkeypatch):
 def test_no_host_filesystem_fast_path():
     assert UnkernelEnvironment.uses_host_filesystem is False
     assert UnkernelEnvironment.cleanup_stops_processes is True
+
+
+def test_sandbox_dir_resolves_per_call_from_active_profile(monkeypatch, tmp_path):
+    """Two profiles with the same task_id must not share a persistent guest disk."""
+    import os
+    import hermes_constants
+
+    monkeypatch.setattr(provider_module.shutil, "which",
+                        lambda name: "/usr/bin/npx" if name == "npx" else None)
+    prov = UnkernelProvider(
+        get_config=lambda key, default=None: {"version": "9.9.9", "persistent_disk": True}.get(key, default)
+    )
+
+    profile_a = tmp_path / "profiles" / "alpha"
+    profile_b = tmp_path / "profiles" / "beta"
+
+    tok_a = hermes_constants.set_hermes_home_override(profile_a)
+    try:
+        env_a = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
+        flags_a = env_a._flags()
+    finally:
+        hermes_constants.reset_hermes_home_override(tok_a)
+
+    tok_b = hermes_constants.set_hermes_home_override(profile_b)
+    try:
+        env_b = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
+        flags_b = env_b._flags()
+    finally:
+        hermes_constants.reset_hermes_home_override(tok_b)
+
+    assert env_a._sandbox_dir == str(profile_a / "sandboxes" / "unkernel")
+    assert env_b._sandbox_dir == str(profile_b / "sandboxes" / "unkernel")
+    disk_a = flags_a[flags_a.index("--data") + 1]
+    disk_b = flags_b[flags_b.index("--data") + 1]
+    assert disk_a == os.path.join(str(profile_a / "sandboxes" / "unkernel"), "default.img")
+    assert disk_b == os.path.join(str(profile_b / "sandboxes" / "unkernel"), "default.img")
+    assert disk_a != disk_b
+
+
+def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.setattr(provider_module.shutil, "which",
+                        lambda name: "/usr/bin/npx" if name == "npx" else None)
+    custom = tmp_path / "custom-disks"
+    prov = UnkernelProvider(
+        get_config=lambda key, default=None: {
+            "version": "9.9.9",
+            "persistent_disk": True,
+            "sandbox_dir": str(custom),
+        }.get(key, default)
+    )
+    env = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="../escape/task")
+    flags = env._flags()
+    disk = flags[flags.index("--data") + 1]
+    assert os.path.dirname(disk) == str(custom)
+    assert ".." not in os.path.basename(disk)

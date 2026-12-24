@@ -27,8 +27,8 @@ description: >-
   mounted read-only at /work by default, no host paths are written, the plugin declares no
   requires_env and contains no self-updater, and unkernel (GPL-2.0-or-later with an MIT SDK) is
   downloaded at runtime rather than redistributed. Commands run in the guest, so Hermes'
-  dangerous-command approvals are skipped while the sandbox is read-only and switched back on when a
-  writable mount is configured.
+  dangerous-command approvals are skipped while the sandbox is read-only and offline, and switched
+  back on when a writable mount or `network: true` is configured.
 maintainer: khayyamsaleem
 tier: community
 category: tools

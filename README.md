@@ -44,8 +44,8 @@ move.
 | Boot | About 1.8 s to a shell prompt. The guest then stays resident and a trivial command costs 0.03 to 0.10 s |
 | Host access | None by default. No host filesystem, no inherited environment, no network |
 | Workspace | Your session workspace is mounted at `/work` read-only, and `cd` into it is tracked |
-| Persistence | Off by default, so every environment gets a fresh guest. `persistent_disk: true` gives each task its own 4 GiB disk in `~/.hermes/sandboxes/unkernel/` with a durable `/data/user` |
-| Dangerous-command approval | Skipped while the sandbox is read-only, and switched back on as soon as a writable mount is configured. Docker's backend uses the same rule |
+| Persistence | Off by default, so every environment gets a fresh guest. `persistent_disk: true` gives each task its own 4 GiB disk under the active profile's `sandboxes/unkernel/` directory with a durable `/data/user` |
+| Dangerous-command approval | Skipped while the sandbox is read-only and offline, and switched back on as soon as a writable mount or `network: true` is configured |
 | Timeouts | A command past its timeout is killed and the guest restarted; you get `exit_code: 124` with `[command exceeded its timeout...]`. A guest that dies is reported as `137` and replaced on the next call |
 | Output floods | Capped at 8 MiB, marked `[output truncated at 8 MiB]`, and the real exit code is still reported |
 | Bundled skill | `unkernel:unkernel-sandbox`, loaded on demand |
@@ -198,11 +198,11 @@ or as `UNKERNEL_*` in the environment.
 | `version` | `0.2.0-261127-3b71fa5` | npm version pinned into `npx -y unkernel@<version>`. Empty uses an `unkernel` on PATH |
 | `mem_mb` | `1024` | Guest memory. Allocations past it are OOM-killed inside the guest |
 | `cpus` | `2` | Guest CPUs, one Web Worker each |
-| `network` | `false` | Guest network. With it on, the guest can also reach the host's loopback |
+| `network` | `false` | Guest network. With it on, the guest can also reach the host's loopback, so dangerous-command approvals stay on |
 | `mount_workspace` | `true` | Mount the session workspace at `/work` |
 | `workspace_writable` | `false` | Read-write mount. Turning it on also turns dangerous-command approvals back on |
 | `persistent_disk` | `false` | Per-task 4 GiB disk under `sandbox_dir`, with a durable `/data/user` |
-| `sandbox_dir` | `~/.hermes/sandboxes/unkernel` | Where those disks live |
+| `sandbox_dir` | `""` (active profile's `sandboxes/unkernel`) | Where those disks live; resolved per call from `hermes_constants.get_hermes_home()` when empty |
 
 ## Disclosure
 
