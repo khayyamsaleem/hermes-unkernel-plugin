@@ -155,3 +155,39 @@ def test_ensure_started_passes_minimal_env_to_popen(monkeypatch):
     assert captured["env"].get("HTTPS_PROXY") == "http://proxy.local:8080"
     assert "OPENAI_API_KEY" not in captured["env"]
     assert "NPM_TOKEN" not in captured["env"]
+
+
+def test_interrupt_aborts_long_command_and_recovers():
+    import threading
+
+    flag = threading.Event()
+    env = make_env(interrupt_check=flag.is_set)
+    try:
+        timer = threading.Timer(0.25, flag.set)
+        timer.start()
+        try:
+            res = env.execute("FAKE:sleep=30 FAKE:out=never", timeout=30)
+        finally:
+            timer.cancel()
+        assert res["exit_code"] == 130
+        assert "interrupted" in res["output"]
+
+        flag.clear()
+        recovered = env.execute("FAKE:out=alive")
+        assert recovered["exit_code"] == 0
+        assert recovered["output"].strip() == "alive"
+    finally:
+        env.cleanup()
+
+
+def test_activity_heartbeat_fires_during_long_command():
+    ticks = []
+    env = make_env(activity_callback=ticks.append, activity_interval=0.1)
+    try:
+        res = env.execute("FAKE:sleep=0.35 FAKE:out=done", timeout=10)
+        assert res["exit_code"] == 0
+        assert res["output"].strip() == "done"
+        assert len(ticks) >= 2
+        assert all("unkernel command running" in t for t in ticks)
+    finally:
+        env.cleanup()

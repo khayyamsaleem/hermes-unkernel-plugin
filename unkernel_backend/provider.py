@@ -10,7 +10,12 @@ from typing import Any, Callable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
-from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment, child_env
+from .unkernel_env import (
+    DEFAULT_GUEST_HOME,
+    UnkernelEnvironment,
+    child_env,
+    parse_port_forwards,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,8 @@ _SETTINGS = {
     "mount_workspace": True,
     "workspace_writable": False,
     "persistent_disk": False,
+    "persist_env": True,
+    "port_forwards": "",
     "sandbox_dir": "",
 }
 
@@ -228,6 +235,14 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         rows.append((True, "unkernel isolation",
                      "network off, workspace read-only" if not self._bool("network") and not self._bool("workspace_writable")
                      else "network=%s, workspace_writable=%s" % (self._bool("network"), self._bool("workspace_writable"))))
+        raw_fwds = self._cfg("port_forwards")
+        if raw_fwds:
+            try:
+                fwds = parse_port_forwards(raw_fwds)
+                rows.append((True, "unkernel port forwards",
+                             ", ".join(f"127.0.0.1:{h}->{g}" for h, g in fwds)))
+            except ValueError as exc:
+                rows.append((False, "unkernel port forwards", str(exc)))
         return rows
 
     # ---- creation --------------------------------------------------------
@@ -273,4 +288,6 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             workspace_writable=self._bool("workspace_writable"),
             persistent_disk=persistent, workspace=mount_source,
             sandbox_dir=sandbox_dir,
+            persist_env=self._bool("persist_env"),
+            port_forwards=self._cfg("port_forwards") or "",
         )

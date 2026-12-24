@@ -19,7 +19,7 @@ Three things about driving unkernel's console are not obvious and are handled he
 from __future__ import annotations
 
 import atexit
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 import os
 import posixpath
@@ -104,6 +104,27 @@ def _safe_disk_id(task_id: str) -> str:
     return cleaned or "default"
 
 
+def parse_port_forwards(raw: object) -> list[tuple[int, int]]:
+    """Parse ``HOSTPORT:GUESTPORT`` entries (list or comma/newline string), validating 1..65535."""
+    if not raw:
+        return []
+    items = (
+        [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, (list, tuple))
+        else [p.strip() for p in re.split(r"[\n,]+", str(raw)) if p.strip()]
+    )
+    out: list[tuple[int, int]] = []
+    for item in items:
+        m = re.match(r"^(\d+):(\d+)$", item)
+        if not m:
+            raise ValueError(f"invalid port_forwards entry {item!r}; expected HOSTPORT:GUESTPORT")
+        host_p, guest_p = int(m.group(1)), int(m.group(2))
+        if not (1 <= host_p <= 65535 and 1 <= guest_p <= 65535):
+            raise ValueError(f"port out of range (1..65535) in port_forwards entry {item!r}")
+        out.append((host_p, guest_p))
+    return out
+
+
 def _clean(text: str) -> str:
     """Drop boot/launcher noise and terminal padding; keep the command's own output verbatim."""
     out = []
@@ -129,7 +150,10 @@ class UnkernelEnvironment:
 
     def __init__(self, *, argv, cwd, timeout, task_id, distro, mem_mb, cpus, network,
                  mount_workspace, workspace_writable, persistent_disk, workspace,
-                 sandbox_dir, **_ignored):
+                 sandbox_dir, persist_env: bool = True, port_forwards: object = "",
+                 interrupt_check: Callable[[], bool] | None = None,
+                 activity_callback: Callable[[str], None] | None = None,
+                 activity_interval: float = 10.0, **_ignored):
         self._argv = list(argv)
         self._home = DEFAULT_GUEST_HOME
         self.timeout = int(timeout or 120)
@@ -141,6 +165,13 @@ class UnkernelEnvironment:
         self._mount = bool(mount_workspace)
         self._writable = bool(workspace_writable)
         self._persistent = bool(persistent_disk)
+        self._persist_env = bool(persist_env)
+        self._port_forwards = parse_port_forwards(port_forwards)
+        self._interrupt_check = interrupt_check
+        self._activity_callback = activity_callback
+        self._activity_interval = float(activity_interval or 10.0)
+        self._cancel_event = threading.Event()
+        self._env_file = f"/tmp/.unkernel_env_{uuid.uuid4().hex[:10]}"
         # os.fspath: a path-like workspace (pathlib.Path, TemporaryDirectory) would otherwise reach
         # the CLI as its repr and the mount would silently not happen.
         self._workspace = os.fspath(workspace) if workspace else ""
@@ -153,6 +184,10 @@ class UnkernelEnvironment:
         self._truncated = False
         self._lock = threading.Lock()
         atexit.register(self.cleanup)
+
+    def cancel(self) -> None:
+        """Signal any in-flight command to abort cleanly (returns exit_code 130)."""
+        self._cancel_event.set()
 
     # ---- helpers ---------------------------------------------------------
 
@@ -174,6 +209,8 @@ class UnkernelEnvironment:
         if self._mount:
             mode = "" if self._writable else ":ro"
             flags += ["--mount", f"{self._workspace}:{GUEST_WORKSPACE}{mode}"]
+        for host_port, guest_port in self._port_forwards:
+            flags += ["--forward", f"{host_port}:{guest_port}"]
         if self._persistent:
             if not self._sandbox_dir:
                 raise ValueError("persistent_disk=True requires a non-empty sandbox_dir")
@@ -197,7 +234,7 @@ class UnkernelEnvironment:
         )
         self._buf, self._tail, self._truncated = "", "", False
         threading.Thread(target=self._pump, daemon=True).start()
-        if not self._wait_for(PROMPT, READY_TIMEOUT):
+        if self._wait_for(PROMPT, READY_TIMEOUT) != "matched":
             boot = _clean(self._buf)[-600:]
             self._kill()
             raise RuntimeError(
@@ -235,18 +272,39 @@ class UnkernelEnvironment:
                 else:
                     self._truncated = True
 
-    def _wait_for(self, token: str, timeout: float) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+    def _wait_for(self, token: str, timeout: float, *,
+                  interrupt_check: Callable[[], bool] | None = None,
+                  activity_callback: Callable[[str], None] | None = None) -> str:
+        """Wait for *token* in output; returns ``"matched"``, ``"interrupted"``, or ``"timeout"``."""
+        start = time.monotonic()
+        deadline = start + timeout
+        last_activity = start
+        check_fn = interrupt_check if interrupt_check is not None else self._interrupt_check
+        act_fn = activity_callback if activity_callback is not None else self._activity_callback
+        while time.monotonic() < deadline:
+            if self._cancel_event.is_set():
+                return "interrupted"
+            if check_fn is not None:
+                try:
+                    if check_fn():
+                        return "interrupted"
+                except Exception:
+                    pass
             with self._lock:
                 if token in self._tail or token in self._buf:
-                    return True
+                    return "matched"
             if self._proc is not None and self._proc.poll() is not None:
                 time.sleep(0.2)  # let the pump drain what the guest wrote before it exited
                 with self._lock:
-                    return token in self._tail or token in self._buf
+                    return "matched" if (token in self._tail or token in self._buf) else "timeout"
+            if act_fn is not None and (time.monotonic() - last_activity) >= self._activity_interval:
+                last_activity = time.monotonic()
+                try:
+                    act_fn(f"unkernel command running ({int(last_activity - start)}s elapsed)")
+                except Exception:
+                    pass
             time.sleep(0.02)
-        return False
+        return "timeout"
 
     def _take(self) -> tuple[str, str, bool]:
         with self._lock:
@@ -274,22 +332,46 @@ class UnkernelEnvironment:
 
     def execute(self, command: str, cwd: str = "", timeout: int | None = None, **kwargs) -> dict:
         """Run *command* in the resident guest and return ``{"output", "exit_code"}``."""
+        self._cancel_event.clear()
         try:
             self.ensure_started()
         except Exception as exc:
             return {"output": f"unkernel: {exc}", "exit_code": 125}
-        return self._run(command, cwd=cwd, timeout=timeout)
+        return self._run(
+            command,
+            cwd=cwd,
+            timeout=timeout,
+            persist_env=self._persist_env,
+            interrupt_check=kwargs.get("interrupt_check"),
+            activity_callback=kwargs.get("activity_callback"),
+        )
 
-    def _run(self, command: str, cwd: str = "", timeout: int | None = None) -> dict:
+    def _run(self, command: str, cwd: str = "", timeout: int | None = None, *,
+             persist_env: bool = False,
+             interrupt_check: Callable[[], bool] | None = None,
+             activity_callback: Callable[[str], None] | None = None) -> dict:
         """Send one command to a guest that is already up (``execute`` after ``ensure_started``)."""
         nonce = uuid.uuid4().hex[:10]
         begin, end = f"__UNKB{nonce}__", f"__UNKE{nonce}__"
         where = self._guest_path(cwd) if cwd else self.cwd
+        if persist_env:
+            ef = shlex.quote(self._env_file)
+            et = shlex.quote(f"{self._env_file}.tmp")
+            cmd_body = command.rstrip().rstrip(";")
+            inner = (
+                f"[ -f {ef} ] && . {ef} 2>/dev/null; "
+                f"{{ {cmd_body}; }}; __urc=$?; "
+                f"( set +e; unset PWD OLDPWD SHLVL _ OPTIND IFS PS1 PS2 PS4 2>/dev/null; "
+                f"export -p > {et} 2>/dev/null && mv -f {et} {ef} ) 2>/dev/null; "
+                f"exit $__urc"
+            )
+        else:
+            inner = command
         # Markers are assembled from two quoted pieces so the tty echo of this line cannot contain
         # the strings the reader waits for; the command's own stdin comes from /dev/null so an
         # interactive program cannot eat the next command line.
         script = (f'echo "__UNK""B{nonce}__"; cd {shlex.quote(where)} 2>/dev/null; '
-                  f'({command}) < /dev/null 2>&1; __rc=$?; echo "__UNK""E{nonce}__ $__rc"')
+                  f'({inner}) < /dev/null 2>&1; __rc=$?; echo "__UNK""E{nonce}__ $__rc"')
         self._take()  # drop anything left from the previous command
         try:
             self._proc.stdin.write((script + "\n").encode())
@@ -299,15 +381,32 @@ class UnkernelEnvironment:
             return {"output": f"unkernel: guest process died ({exc}); it will be restarted "
                               "on the next command", "exit_code": 137}
 
-        if not self._wait_for(end, float(timeout or self.timeout)):
+        try:
+            status = self._wait_for(
+                end,
+                float(timeout or self.timeout),
+                interrupt_check=interrupt_check,
+                activity_callback=activity_callback,
+            )
+        except KeyboardInterrupt:
+            status = "interrupted"
+
+        if status != "matched":
             text, tail, truncated = self._take()
             dead = self._proc is None or self._proc.poll() is not None
-            self._kill()  # a killed command can leave the tty mid-line: start clean next time
-            note = ("\n[the guest exited while the command was running; it will be restarted]"
-                    if dead else
-                    "\n[command exceeded its timeout; the guest was restarted]")
+            self._kill()  # an interrupted or timed-out command can leave the tty mid-line: start clean
+            self._cancel_event.clear()
+            if status == "interrupted":
+                note = "\n[command interrupted; the guest was restarted]"
+                rc = 130
+            elif dead:
+                note = "\n[the guest exited while the command was running; it will be restarted]"
+                rc = 137
+            else:
+                note = "\n[command exceeded its timeout; the guest was restarted]"
+                rc = 124
             return {"output": _clean(text + tail) + note + (TRUNCATION_NOTE if truncated else ""),
-                    "exit_code": 137 if dead else 124}
+                    "exit_code": rc}
 
         text, tail, truncated = self._take()
         body = text.split(begin, 1)[-1]

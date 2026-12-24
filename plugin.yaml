@@ -76,6 +76,20 @@ config_schema:
       Gives each Hermes task its own 4 GiB data disk under the active profile's
       sandboxes/unkernel/ directory (or sandbox_dir if set), so the guest keeps its files across
       commands and sessions. Off = ephemeral.
+  persist_env:
+    type: bool
+    default: true
+    label: Persist exported env vars
+    description: >
+      Preserves `export VAR=value` across commands in the same guest environment via a POSIX sh
+      snapshot file in /tmp.
+  port_forwards:
+    type: str
+    default: ""
+    label: Offline port forwards
+    description: >
+      Optional comma- or newline-separated HOSTPORT:GUESTPORT pairs (--forward), binding host
+      127.0.0.1:HOSTPORT to guest 127.0.0.1:GUESTPORT over vsock (works even with network: false).
   sandbox_dir:
     type: str
     default: ""

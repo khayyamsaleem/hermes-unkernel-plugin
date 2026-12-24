@@ -194,3 +194,23 @@ def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch,
     disk = flags[flags.index("--data") + 1]
     assert os.path.dirname(disk) == str(custom)
     assert ".." not in os.path.basename(disk)
+
+
+def test_port_forwards_flags_validation_and_doctor():
+    env = make_env(network=False, port_forwards="8080:80, 9000:3000")
+    flags = env._flags()
+    assert "--no-net" in flags
+    assert "--forward" in flags
+    assert "8080:80" in flags
+    assert "9000:3000" in flags
+
+    with pytest.raises(ValueError, match="port_forwards"):
+        make_env(port_forwards="bad-spec")
+    with pytest.raises(ValueError, match="out of range"):
+        make_env(port_forwards="70000:80")
+
+    prov = UnkernelProvider(
+        get_config=lambda key, default=None: {"version": "9.9.9", "port_forwards": "8080:80"}.get(key, default)
+    )
+    rows = prov.doctor_checks()
+    assert any("port forwards" in label and "127.0.0.1:8080->80" in detail for ok, label, detail in rows if ok)
