@@ -13,7 +13,7 @@
 name: unkernel
 title: unkernel
 repo: https://github.com/khayyamsaleem/hermes-unkernel-plugin
-sha: b9b3cde3fdc80ed1330bae113379e964a84fa6a1
+sha: f46dc7e6bfa06427660572a5670fdcf187699111
 description: >-
   Local, daemonless terminal backend: Hermes' terminal, file and execute_code tools run inside an
   aarch64 Linux guest booted by unkernel (a real Linux kernel compiled to WebAssembly) as an
