@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import threading
+import uuid
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -28,12 +29,19 @@ from .host import GuestError, GuestHost, GuestProcess, child_env
 logger = logging.getLogger(__name__)
 
 HOST_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host.mjs")
+#: Preload that turns fsync into a no-op under the permission model (see the file); only with a data disk.
+NOFSYNC_PRELOAD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nofsync.mjs")
 GUEST_HOME = "/home/user"
 GUEST_WORKSPACE = "/work"
 #: Where ``tools_dir`` is mounted (always read-only). Its ``bin/`` is linked into ``~/.local/bin``,
 #: which is on the guest's default PATH.
 GUEST_TOOLS = "/opt/tools"
 GUEST_SCRATCH = "/tmp"
+#: unkernel's spawn carries argv and environment in one kwtty OPEN frame of at most 64 KiB. A script
+#: longer than this is written to a private file in the guest first (Docker's limit, for comparison,
+#: is Linux's 128 KiB per argument).
+INLINE_SCRIPT_MAX = 48 * 1024
+STAGE_TIMEOUT = 60
 #: unkernel's package declares ``engines: node >= 24``.
 MIN_NODE = 24
 #: Node's permission model covers the network (``--allow-net``) from this major version on.
@@ -131,8 +139,9 @@ def node_argv(node: str, spec: GuestSpec, *, permissions: bool, major: int | Non
             reads.append(spec.tools_dir)
         if spec.data_disk:
             disk_dir = os.path.dirname(spec.data_disk)
-            reads.append(disk_dir)
+            reads += [disk_dir, NOFSYNC_PRELOAD]
             writes.append(disk_dir)
+            argv.append(f"--import={NOFSYNC_PRELOAD}")
         argv += ["--permission", "--allow-worker"]
         argv += [f"--allow-fs-read={os.path.realpath(p)}" for p in dict.fromkeys(reads)]
         argv += [f"--allow-fs-write={os.path.realpath(p)}" for p in dict.fromkeys(writes)]
@@ -145,8 +154,9 @@ def node_argv(node: str, spec: GuestSpec, *, permissions: bool, major: int | Non
 class UnkernelBackend(ScriptBackend):
     """Runs Hermes's bash scripts in one resident guest, rebooting it if it dies."""
 
-    def __init__(self, make_host: Callable[[], GuestHost]) -> None:
+    def __init__(self, make_host: Callable[[], GuestHost], *, data_disk: str | None = None) -> None:
         self._make_host = make_host
+        self._data_disk = data_disk
         self._host: GuestHost | None = None
         self._lock = threading.Lock()
         self._env_ref: Callable[[], object] | None = None
@@ -168,6 +178,7 @@ class UnkernelBackend(ScriptBackend):
             if host is not None:
                 host.close(force=True)
                 self._host = None
+                self._sync_disk()
             host = self._make_host()
             host.start()
             self._host = host
@@ -183,8 +194,32 @@ class UnkernelBackend(ScriptBackend):
 
     def start(self, request: ShellScript) -> GuestProcess:
         host = self.boot()
-        argv = ["bash", "-l", "-c", request.script] if request.login else ["bash", "-c", request.script]
-        return host.spawn(argv, request.stdin)
+        bash = ["bash", "-l"] if request.login else ["bash"]
+        if len(request.script.encode("utf-8")) <= INLINE_SCRIPT_MAX:
+            return host.spawn([*bash, "-c", request.script], request.stdin)
+        path = self._stage(host, request.script)
+        if path is None:
+            return host.spawn(["sh", "-c", 'echo "unkernel: could not write a long command to the guest\'s /tmp" >&2; '
+                                           "exit 125"])
+        return host.spawn([*bash, path], request.stdin)
+
+    @staticmethod
+    def _stage(host: GuestHost, script: str) -> str | None:
+        """Write *script* to a private file in the guest; its first line removes it once bash has it open."""
+        path = f"{GUEST_SCRATCH}/.hermes-script-{uuid.uuid4().hex}"
+        writer = host.spawn(["sh", "-c", 'umask 077 && cat > "$1"', "sh", path], 'rm -f -- "$0"\n' + script)
+        try:
+            output = writer.stdout.read()
+            code = writer.wait(timeout=STAGE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            writer.kill()
+            return None
+        finally:
+            writer.stdout.close()
+        if code != 0:
+            logger.warning("unkernel: staging a long command failed (%s): %s", code, output[-300:])
+            return None
+        return path
 
     def close(self) -> None:
         with self._lock:
@@ -192,3 +227,19 @@ class UnkernelBackend(ScriptBackend):
             host, self._host = self._host, None
         if host is not None:
             host.close()
+        self._sync_disk()
+
+    def _sync_disk(self) -> None:
+        """fsync the data disk image once its guest is down: confined, Node cannot (nofsync.mjs)."""
+        if not self._data_disk:
+            return
+        try:
+            fd = os.open(self._data_disk, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            logger.warning("unkernel: could not fsync %s: %s", self._data_disk, exc)
+        finally:
+            os.close(fd)

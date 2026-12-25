@@ -126,3 +126,26 @@ def test_tools_dir_is_on_path_and_read_only(make_env, tmp_path):
     env = make_env(tools_dir=str(tools), mount_workspace=False)
     result = env.execute("hello-tool; touch /opt/tools/x 2>/dev/null && echo WRITABLE || echo read-only")
     assert result["output"].split() == ["tool-ran", "read-only"], result
+
+
+def test_persistent_disk_is_created_under_node_permissions_and_survives(make_env, tmp_path):
+    # Node's permission model refuses fsync, which the SDK calls when it first creates a data disk.
+    disks = tmp_path / "disks"
+    env = make_env(task_id="disk", persistent_disk=True, sandbox_dir=str(disks))
+    assert env.execute("echo kept > /data/user/f && cat /data/user/f")["output"].strip() == "kept"
+    env.cleanup()
+    again = make_env(task_id="disk", persistent_disk=True, sandbox_dir=str(disks))
+    assert again.execute("cat /data/user/f")["output"].strip() == "kept"
+
+
+def test_commands_longer_than_a_spawn_frame_run(make_env):
+    # unkernel's spawn frame holds 64 KiB; Hermes wraps a command in its own script, and a model
+    # writing a file with a heredoc easily passes that.
+    env = make_env(task_id="long")
+    for size in (60_000, 300_000):
+        result = env.execute("cat <<'EOF' | wc -c\n" + "b" * size + "\nEOF")
+        assert result["returncode"] == 0 and result["output"].strip() == str(size + 1), (size, result)
+    assert env.execute("ls -a /tmp | grep -c hermes-script || true")["output"].strip() == "0"
+    # A staged script still gets the command's stdin.
+    result = env.execute("head -c 10; echo; echo " + "c" * 70_000 + " | wc -c", stdin_data="from-stdin and more")
+    assert result["output"].split() == ["from-stdin", "70001"], result

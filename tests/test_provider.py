@@ -18,8 +18,9 @@ class Recorder:
 
     last: "Recorder | None" = None
 
-    def __init__(self, make_host):
+    def __init__(self, make_host, data_disk=None):
         self.host = make_host()
+        self.data_disk = data_disk
         self.opened = None
         Recorder.last = self
 
@@ -204,7 +205,19 @@ def test_persistent_disk_is_per_task_and_its_directory_is_writable(stubbed):
     assert config["data_disk"].startswith(os.path.realpath(sandboxes) + os.sep)
     assert ".." not in os.path.basename(config["data_disk"]) and "/" not in os.path.basename(config["data_disk"])
     assert "/data/user" in config["setup"]
-    assert f"--allow-fs-write={os.path.realpath(sandboxes)}" in Recorder.last.host.argv
+    argv = Recorder.last.host.argv
+    assert f"--allow-fs-write={os.path.realpath(sandboxes)}" in argv
+    # Node's permission model refuses fsync, which the guest's block device needs: the preload stubs
+    # it in every thread, and the backend fsyncs the image itself once the guest is down.
+    from unkernel_backend.backend import NOFSYNC_PRELOAD
+    assert f"--import={NOFSYNC_PRELOAD}" in argv and f"--allow-fs-read={os.path.realpath(NOFSYNC_PRELOAD)}" in argv
+    assert Recorder.last.data_disk == config["data_disk"]
+
+
+def test_no_fsync_preload_without_a_data_disk(stubbed):
+    _, create = created()
+    create(cwd="/home/user", timeout=60)
+    assert not any(a.startswith("--import=") for a in Recorder.last.host.argv)
 
 
 def test_hermes_container_defaults_do_not_override_the_backend(monkeypatch, stubbed):

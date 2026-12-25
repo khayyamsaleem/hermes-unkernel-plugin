@@ -243,11 +243,27 @@ function handle(req) {
 	}
 }
 
+function withTimeout(promise, ms) {
+	let timer;
+	return Promise.race([promise, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("timed out")), ms)))])
+		.finally(() => clearTimeout(timer));
+}
+
 async function shutdown(why) {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	log(`shutting down: ${why}`);
-	if (vm) await vm.stop({ code: 0, reason: why }).catch(() => {});
+	if (vm) {
+		// stop() does not tell the guest, so whatever its page cache holds for the data disk or a
+		// writable mount would be lost. sync(2) in the guest returns once that is written back; the
+		// SDK's sync() then waits for the disks to confirm. Both are bounded, so a wedged guest
+		// still goes down in time (the plugin's own deadline is 10 s).
+		if (config.data_disk || (config.mounts ?? []).some((m) => !m.read_only)) {
+			await withTimeout(vm.exec("/bin/sync", [], { timeout: 4000 }), 4500).catch(() => {});
+			await vm.sync({ timeout: 2000 }).catch(() => {});
+		}
+		await vm.stop({ code: 0, reason: why }).catch(() => {});
+	}
 	process.exit(0);
 }
 

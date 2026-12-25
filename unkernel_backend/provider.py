@@ -415,7 +415,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         logger.info("unkernel: booting %s (%s MiB, %s CPU%s, network=%s, workspace=%s)",
                     os.path.basename(distro_image), mem_mb, cpus, "" if cpus == 1 else "s",
                     spec.network, ("rw " if spec.workspace_writable else "ro ") + workspace if workspace else "none")
-        backend = UnkernelBackend(lambda: GuestHost(argv, spec.config()))
+        backend = UnkernelBackend(lambda: GuestHost(argv, spec.config()), data_disk=spec.data_disk)
         try:
             backend.boot()
         except GuestError as exc:
