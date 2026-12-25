@@ -30,4 +30,4 @@ jobs:
         run: python -m pytest -q
 
       - name: Byte-compile benches
-        run: python -m py_compile bench/*.py unkernel_backend/*.py
+        run: python -m py_compile tests/bench/*.py unkernel_backend/*.py

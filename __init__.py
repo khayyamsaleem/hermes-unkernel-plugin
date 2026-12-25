@@ -1,25 +1,24 @@
 """Directory-install shim for Hermes.
 
-`hermes plugins install khayyamsaleem/hermes-unkernel-plugin` copies this tree into
-`~/.hermes/plugins/unkernel/` and loads the directory beside `plugin.yaml`, looking for
-`register()` here. The code lives in the `unkernel_backend` package, so put this directory on
-`sys.path` and re-export from it.
+`hermes plugins install khayyamsaleem/hermes-unkernel-plugin` copies this tree into the profile's
+`plugins/unkernel/` and imports the directory as a package (``hermes_plugins.unkernel``, with a
+per-profile suffix when another profile claimed that name first), looking for `register()` here. The
+code lives in the `unkernel_backend` subpackage and is imported relatively, so every profile in a
+multiplexed gateway gets its own copy: an absolute `import unkernel_backend` would hand all of them
+whichever copy a process imported first.
 """
 
 from __future__ import annotations
 
-import os
-import sys
+if __package__:
+    from .unkernel_backend import DEFAULT_VERSION, UnkernelBackend, UnkernelProvider, register
+else:  # imported as a top-level module (not how Hermes loads it): use this directory as a path entry
+    import os
+    import sys
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-from unkernel_backend import (  # noqa: E402,F401
-    DEFAULT_VERSION,
-    UnkernelBackend,
-    UnkernelProvider,
-    register,
-)
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
+    from unkernel_backend import DEFAULT_VERSION, UnkernelBackend, UnkernelProvider, register  # noqa: E402
 
 __all__ = ["DEFAULT_VERSION", "UnkernelBackend", "UnkernelProvider", "register"]

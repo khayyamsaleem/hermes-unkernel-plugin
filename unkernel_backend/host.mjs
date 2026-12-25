@@ -114,7 +114,9 @@ async function boot() {
 		vsock: true,
 		disks,
 		mounts,
-		net: config.network ? { kind: "net", backend: { kind: "direct" }, hostLoopback: true } : undefined,
+		// Never hostLoopback: a guest that may reach the internet has no business with services that
+		// listen only on this machine.
+		net: config.network ? { kind: "net", backend: { kind: "direct" }, hostLoopback: false } : undefined,
 		onOutput: onConsole,
 		log,
 	});

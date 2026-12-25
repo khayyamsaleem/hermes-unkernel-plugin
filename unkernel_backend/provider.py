@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
-import posixpath
 import re
 from typing import Any, Callable, Optional
 
@@ -12,7 +12,7 @@ from agent.terminal_env_provider import TerminalEnvironmentProvider
 
 from . import assets
 from .backend import (GUEST_HOME, GUEST_SCRATCH, GUEST_WORKSPACE, MIN_NODE, NET_PERMISSION_NODE,
-                      GuestSpec, UnkernelBackend, find_node, node_argv, node_major)
+                      GuestSpec, UnkernelBackend, find_node, guest_path, node_argv, node_major, under)
 from .host import GuestError, GuestHost
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,6 @@ INSTALL_URL = "https://unkernel.dev"
 #: unkernel publishes date-stamped prereleases. Its package integrity and guest image hashes are
 #: recorded in assets.PINS; bump both together, deliberately.
 DEFAULT_VERSION = next(iter(assets.PINS))
-DEFAULT_GUEST_HOME = GUEST_HOME
 
 #: Settings a user may set (plugin-scoped via `hermes plugins config unkernel`, `terminal.unkernel_*`
 #: in config.yaml, or `UNKERNEL_*` in the environment). Declared in plugin.yaml's config_schema.
@@ -32,14 +31,13 @@ _SETTINGS = {
     "mem_mb": 1024,
     "cpus": 1,
     "network": False,
-    "mount_workspace": True,
+    "mount_workspace": False,
     "workspace_writable": False,
     "persistent_disk": False,
     "sandbox_dir": "",
     "tools_dir": "",
     "assets_dir": "",
     "cache_dir": "",
-    "allow_unpinned": False,
     "node_permissions": True,
 }
 
@@ -49,7 +47,7 @@ MAX_MEM_MB = 4096
 MAX_CPUS = 8
 
 _CONTAINER_KEYS = ("container_memory", "container_cpu", "container_persistent")
-#: Guest paths a configured cwd may name without existing on this host.
+#: Guest directories a session may start in; a host directory of the same name is not a workspace.
 _GUEST_ROOTS = (GUEST_HOME, GUEST_WORKSPACE, "/tmp", "/opt/tools", "/data")
 
 
@@ -70,7 +68,7 @@ def hermes_container_defaults() -> dict[str, Any]:
     value equal to its default says nothing about what the caller wants.
     """
     try:
-        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        from hermes_cli.config import DEFAULT_CONFIG
         terminal = DEFAULT_CONFIG.get("terminal") or {}
         return {key: terminal[key] for key in _CONTAINER_KEYS if key in terminal}
     except Exception:
@@ -96,9 +94,32 @@ def default_cache_dir() -> str:
     return os.path.join(_hermes_home(), "cache", "unkernel")
 
 
-def _safe_disk_id(task_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id or "default")).strip(".")
-    return cleaned or "default"
+def _disk_id(task_id: str) -> str:
+    """A file name for *task_id*'s disk. Ids that had to be changed get a hash of the original, so
+    no two tasks (``a:b`` and ``a_b``) ever share a disk."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", task_id).strip(".")[:80]
+    if name != task_id:
+        name += "-" + hashlib.sha256(task_id.encode()).hexdigest()[:12]
+    return name
+
+
+def _holds_credentials(path: str) -> bool:
+    """Whether *path* contains the user's home (``~/.ssh``, ``~/.aws``) or touches a Hermes home (its
+    ``.env``): too much to hand a sandbox, even read-only. ``/`` contains both."""
+    path = os.path.realpath(path)
+    hermes = {os.path.realpath(p) for p in (_hermes_home(), os.path.expanduser("~/.hermes"))}
+    return (under(os.path.realpath(os.path.expanduser("~")), path)
+            or any(under(home, path) or under(path, home) for home in hermes))
+
+
+def _guest_cwd(cwd: str, workspace: str) -> str:
+    """The guest directory the session starts in."""
+    mapped = guest_path(cwd, workspace)
+    if mapped:
+        return mapped
+    if workspace and cwd in ("", "~", GUEST_HOME):  # Hermes's default for this backend, not a choice
+        return GUEST_WORKSPACE
+    return cwd if any(under(cwd, root) for root in _GUEST_ROOTS) else GUEST_HOME
 
 
 class UnkernelProvider(TerminalEnvironmentProvider):
@@ -114,9 +135,9 @@ class UnkernelProvider(TerminalEnvironmentProvider):
     session_isolated_when_nonpersistent = True
 
     def __init__(self, get_config: Optional[Callable[..., Any]] = None,
-                 set_config: Optional[Callable[..., Any]] = None) -> None:
+                 session_cwd: Optional[Callable[[], str]] = None) -> None:
         self._get_config = get_config
-        self._set_config = set_config
+        self._session_cwd = session_cwd
 
     # ---- settings --------------------------------------------------------
 
@@ -196,23 +217,10 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def skip_container_guards(self) -> bool:
-        """Disposable only while isolated from host writes and host loopback.
-
-        A read-only, offline guest cannot damage host files or reach host loopback services, so
-        approval prompts are pure noise there; the moment a writable mount or the guest network is
-        enabled (guest gateway ``10.0.2.2`` reaches host ``127.0.0.1``), dangerous-command approvals
-        stay on.
-        """
+        """Disposable only while it can change nothing outside itself: a writable mount reaches host
+        files and the network reaches other machines, so either keeps command approvals on."""
         writable_mount = self._bool("mount_workspace") and self._bool("workspace_writable")
         return not (writable_mount or self._bool("network"))
-
-    @property
-    def strip_env_keys(self) -> frozenset:
-        return frozenset({"NPM_TOKEN", "NODE_AUTH_TOKEN"})
-
-    @property
-    def cache_path_base(self) -> Optional[str]:
-        return None
 
     # ---- health ----------------------------------------------------------
 
@@ -235,7 +243,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                          node, major, MIN_NODE)
             return False
         try:
-            assets.pins_for(self._version(), allow_unpinned=self._bool("allow_unpinned"))
+            assets.pins_for(self._version())
         except assets.AssetError as exc:
             logger.error("unkernel: %s", exc)
             return False
@@ -272,41 +280,37 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             logger.warning("unkernel: pre-fetch skipped (%s)", exc)
 
     def doctor_checks(self) -> list[tuple[bool, str, str]]:
-        rows: list[tuple[bool, str, str]] = []
         node, major = self._node_status()
-        node_ok = bool(node) and major is not None and major >= MIN_NODE
-        rows.append((node_ok, "unkernel runtime",
-                     f"{node} (Node {major})" if node else f"node not found: install Node {MIN_NODE}+"))
         version, distro = self._version(), self._str("distro") or "debian"
-        pinned = version in assets.PINS
-        rows.append((pinned or self._bool("allow_unpinned"), "unkernel version",
-                     f"{version} ({'hashes recorded in the plugin' if pinned else 'UNPINNED'})"))
-        found = []
-        for what, fetch in (("package", lambda **kw: assets.package_dir(version, **kw)),
-                            (f"{distro} image", lambda **kw: assets.distro_image(version, distro, **kw))):
-            try:
-                found.append(f"{what}: {fetch(cache_dir=self._cache_dir(), assets_dir=self._assets_dir(), allow_unpinned=self._bool('allow_unpinned'), fetch=False)}")
-            except assets.AssetError as exc:
-                found.append(f"{what}: missing ({exc})")
-        rows.append((all("missing" not in f for f in found), "unkernel files (verified)", "; ".join(found)))
-        sandboxed = self._bool("node_permissions")
-        net = self._bool("network")
-        detail = ("Node permission model: reads limited to the package, image and mounts"
-                  + ("" if not sandboxed else
-                     ("; no sockets" if not net and major and major >= NET_PERMISSION_NODE else
-                      "" if net else f"; sockets not covered before Node {NET_PERMISSION_NODE}")))
-        rows.append((sandboxed, "unkernel host confinement", detail if sandboxed else "off (node_permissions: false)"))
-        rows.append((True, "unkernel isolation",
-                     "network off, workspace read-only" if not net and not self._bool("workspace_writable")
-                     else f"network={net}, workspace_writable={self._bool('workspace_writable')}"))
-        return rows
+        confined, net = self._bool("node_permissions"), self._bool("network")
+        try:
+            files = (True, ", ".join(self._resolve_assets(distro, fetch=False)))
+        except assets.AssetError as exc:
+            files = (False, f"{exc}; downloaded on first use")
+        confinement = "off (node_permissions: false)"
+        if confined:
+            confinement = "Node permission model: reads limited to the package, image and mounts"
+            if not net:
+                confinement += ("; no sockets" if (major or 0) >= NET_PERMISSION_NODE
+                                else f"; sockets not covered before Node {NET_PERMISSION_NODE}")
+        mount = ("not mounted" if not self._bool("mount_workspace")
+                 else "writable" if self._bool("workspace_writable") else "read-only")
+        return [
+            (bool(node) and (major or 0) >= MIN_NODE, "unkernel runtime",
+             f"{node} (Node {major})" if node else f"node not found: install Node {MIN_NODE}+"),
+            (version in assets.PINS, "unkernel version",
+             f"{version} ({'hashes recorded in the plugin' if version in assets.PINS else 'no recorded hashes'})"),
+            (files[0], "unkernel files (verified)", files[1]),
+            (confined, "unkernel host confinement", confinement),
+            (True, "unkernel isolation", f"network {'on' if net else 'off'}, workspace {mount}"),
+        ]
 
     # ---- creation --------------------------------------------------------
 
-    def _resolve_assets(self, distro: str) -> tuple[str, str]:
+    def _resolve_assets(self, distro: str, *, fetch: bool = True) -> tuple[str, str]:
         """``(package_dir, image)``: verified copies, downloaded into the cache when missing."""
-        version, unpinned = self._version(), self._bool("allow_unpinned")
-        kwargs = dict(cache_dir=self._cache_dir(), assets_dir=self._assets_dir(), allow_unpinned=unpinned)
+        version = self._version()
+        kwargs = dict(cache_dir=self._cache_dir(), assets_dir=self._assets_dir(), fetch=fetch)
         package = assets.package_dir(version, **kwargs)
         if os.path.isabs(distro):
             return package, distro
@@ -320,25 +324,27 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             if not os.path.isfile(choice):
                 raise ValueError(f"unkernel image {choice!r} is not a file")
             return choice
-        known = assets.pins_for(self._version(), allow_unpinned=self._bool("allow_unpinned"))["distros"]
+        known = assets.pins_for(self._version())["distros"]
         if choice not in known:
             raise ValueError(f"unkernel distro {choice!r} is not one of {', '.join(known)} "
                              "(or an absolute path to an image file)")
         return choice
 
-    def _guest_cwd(self, cwd: str, workspace: str) -> str:
-        """The guest directory the session starts in."""
-        if not cwd or cwd == "~":
-            return GUEST_WORKSPACE if workspace else GUEST_HOME
-        if workspace and (cwd == workspace or cwd.startswith(workspace.rstrip("/") + "/")):
-            rest = cwd[len(workspace):].lstrip("/")
-            return posixpath.join(GUEST_WORKSPACE, rest) if rest else GUEST_WORKSPACE
-        if not posixpath.isabs(cwd):
-            return posixpath.join(GUEST_HOME, cwd)
-        if cwd.startswith(_GUEST_ROOTS):
-            return posixpath.normpath(cwd)
-        # A host directory that is not mounted means nothing in the guest.
-        return GUEST_HOME if os.path.exists(cwd) else posixpath.normpath(cwd)
+    def _workspace(self, cwd: str) -> str:
+        """The host directory to mount at /work, or "". Off unless asked for, as Docker's is in Hermes.
+
+        It is the directory Hermes starts the session in or, when Hermes replaced that with this
+        backend's default (it does for anything under /Users or /home), the session's own record."""
+        if not self._bool("mount_workspace"):
+            return ""
+        for path in (cwd, self._session_cwd() if self._session_cwd else ""):
+            if path and path not in _GUEST_ROOTS and os.path.isabs(path) and os.path.isdir(path):
+                if not _holds_credentials(path):
+                    return path
+                logger.warning("unkernel: not mounting %s: it holds your home or Hermes's credentials. "
+                               "Start the session in a project directory.", path)
+                return ""
+        return ""
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default",
                            image: Optional[str] = None, container_config: Optional[dict[str, Any]] = None,
@@ -382,15 +388,8 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                 "Check the network (the first use downloads them), or prepare assets_dir with "
                 "`python3 -I unkernel_backend/assets.py fetch --dest DIR`.") from exc
 
-        # The session's working directory is what the model means by "here": mount *it* (read-only
-        # by default), and only when it is a real host directory. The filesystem root never is.
         cwd = os.fspath(cwd) if cwd else ""
-        workspace = ""
-        if self._bool("mount_workspace") and cwd and os.path.isdir(cwd):
-            if os.path.realpath(cwd) == "/":
-                logger.warning("unkernel: not mounting / as the workspace")
-            else:
-                workspace = cwd
+        workspace = self._workspace(cwd)
 
         tools_dir = self._str("tools_dir")
         if tools_dir:
@@ -405,8 +404,8 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         if persistent_disk:
             configured = self._str("sandbox_dir")
             sandbox_dir = os.path.expanduser(configured) if configured else default_sandbox_dir()
-            os.makedirs(sandbox_dir, exist_ok=True)
-            data_disk = os.path.join(sandbox_dir, f"{_safe_disk_id(task_id)}.img")
+            os.makedirs(sandbox_dir, mode=0o700, exist_ok=True)
+            data_disk = os.path.join(sandbox_dir, f"{_disk_id(task_id)}.img")
 
         spec = GuestSpec(package_dir=package_dir, distro_image=distro_image, mem_mb=mem_mb, cpus=cpus,
                          network=self._bool("network"), tools_dir=tools_dir, workspace=workspace,
@@ -415,18 +414,25 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         logger.info("unkernel: booting %s (%s MiB, %s CPU%s, network=%s, workspace=%s)",
                     os.path.basename(distro_image), mem_mb, cpus, "" if cpus == 1 else "s",
                     spec.network, ("rw " if spec.workspace_writable else "ro ") + workspace if workspace else "none")
-        backend = UnkernelBackend(lambda: GuestHost(argv, spec.config()), data_disk=spec.data_disk)
+        backend = UnkernelBackend(lambda: GuestHost(argv, spec.config()), data_disk=data_disk,
+                                  workspace=workspace)
         try:
             backend.boot()
         except GuestError as exc:
+            backend.close()
             raise _connection_error(f"the unkernel guest did not start: {exc}",
                                     "The next command tries again; `hermes doctor` shows the setup.") from exc
         persist_env = self._terminal_config().get("persistent_shell", True) is not False
         try:
-            env = backend.open(cwd=self._guest_cwd(cwd, workspace), timeout=timeout, scratch=GUEST_SCRATCH,
+            env = backend.open(cwd=_guest_cwd(cwd, workspace), timeout=timeout, scratch=GUEST_SCRATCH,
                                persistent=persist_env)
         except BaseException:
             backend.close()
             raise
         backend.attach(env)
+        if workspace:
+            # Docker's declaration of its /workspace bind: Hermes maps a host path at or under the
+            # mounted directory (a cwd override, a file tool's path, a recorded cwd) to its guest path.
+            env.host_cwd = workspace
+            env.host_cwd_mount = GUEST_WORKSPACE
         return env

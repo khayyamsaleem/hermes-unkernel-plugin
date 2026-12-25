@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import types
 
 import pytest
 
 from _helpers import make_provider
 from unkernel_backend import backend as backend_module
 from unkernel_backend import provider as provider_module
-from unkernel_backend.backend import GUEST_TOOLS, GUEST_WORKSPACE, HOST_SCRIPT, GuestSpec, node_argv
-from unkernel_backend.provider import UnkernelProvider
+from unkernel_backend.backend import (GUEST_TOOLS, GUEST_WORKSPACE, HOST_SCRIPT, NOFSYNC_PRELOAD, GuestSpec,
+                                      UnkernelBackend, guest_path, node_argv)
+from unkernel_backend.host import GuestError
+from unkernel_backend.provider import UnkernelProvider, _disk_id, _guest_cwd
 
 
 class Recorder:
@@ -18,9 +21,10 @@ class Recorder:
 
     last: "Recorder | None" = None
 
-    def __init__(self, make_host, data_disk=None):
+    def __init__(self, make_host, data_disk="", workspace=""):
         self.host = make_host()
         self.data_disk = data_disk
+        self.workspace = workspace
         self.opened = None
         Recorder.last = self
 
@@ -29,7 +33,7 @@ class Recorder:
 
     def open(self, **kwargs):
         self.opened = kwargs
-        return object()
+        return types.SimpleNamespace()
 
     def attach(self, env):
         pass
@@ -104,7 +108,7 @@ def test_settings_precedence(monkeypatch):
 
 
 def test_boot_config_and_permission_flags(stubbed):
-    _, create = created(tools_dir=str(stubbed["tmp"]), mount_workspace=False)
+    _, create = created(tools_dir=str(stubbed["tmp"]))
     create(cwd="/home/user", timeout=60, task_id="t1")
     host = Recorder.last.host
     config = host.config
@@ -128,7 +132,7 @@ def test_boot_config_and_permission_flags(stubbed):
 def test_network_and_writable_workspace_widen_the_allowlist(stubbed):
     workspace = stubbed["tmp"] / "ws"
     workspace.mkdir()
-    _, create = created(network=True, workspace_writable=True)
+    _, create = created(network=True, mount_workspace=True, workspace_writable=True)
     create(cwd=str(workspace), timeout=60)
     argv = Recorder.last.host.argv
     assert "--allow-net" in argv
@@ -151,24 +155,81 @@ def test_node_permissions_can_be_turned_off(stubbed):
     assert "--permission" not in Recorder.last.host.argv
 
 
-def test_workspace_is_only_a_real_host_directory_and_never_root(stubbed):
-    _, create = created()
-    create(cwd="/home/user", timeout=60)                  # a guest path: nothing to mount
-    assert Recorder.last.host.config["mounts"] == []
-    create(cwd="/", timeout=60)
-    assert Recorder.last.host.config["mounts"] == []
+def mounts():
+    return [m["host"] for m in Recorder.last.host.config["mounts"]]
+
+
+def test_no_host_directory_is_mounted_unless_asked_for(stubbed):
+    _, create = created(session_cwd=stubbed["tmp"])
+    env = create(cwd=str(stubbed["tmp"]), timeout=60)
+    assert mounts() == [] and not hasattr(env, "host_cwd")
     assert Recorder.last.opened["cwd"] == "/home/user"     # an unmounted host dir means nothing inside
 
 
-def test_host_workspace_cwd_maps_into_the_mount(stubbed):
-    workspace = stubbed["tmp"] / "ws"
-    (workspace / "a" / "b").mkdir(parents=True)
-    provider = make_provider()
-    assert provider._guest_cwd(str(workspace / "a" / "b"), str(workspace)) == f"{GUEST_WORKSPACE}/a/b"
-    assert provider._guest_cwd(str(workspace), str(workspace)) == GUEST_WORKSPACE
-    assert provider._guest_cwd("~", "") == "/home/user"
-    assert provider._guest_cwd("proj", "") == "/home/user/proj"
-    assert provider._guest_cwd("/tmp/x", "") == "/tmp/x"
+@pytest.mark.parametrize("handed", ["/home/user", ""])
+def test_the_session_directory_is_mounted_read_only(stubbed, handed):
+    """Hermes hands this backend its default cwd in place of a host path under /Users or /home; its
+    record of the session (ctx.session_cwd) still names that directory."""
+    workspace = stubbed["tmp"] / "project"
+    workspace.mkdir()
+    _, create = created(mount_workspace=True, session_cwd=workspace)
+    env = create(cwd=handed, timeout=60)
+    assert Recorder.last.host.config["mounts"] == [
+        {"host": os.path.realpath(workspace), "guest": GUEST_WORKSPACE, "read_only": True}]
+    assert not any(a.startswith("--allow-fs-write") for a in Recorder.last.host.argv)
+    assert Recorder.last.opened["cwd"] == GUEST_WORKSPACE
+    assert (env.host_cwd, env.host_cwd_mount) == (str(workspace), GUEST_WORKSPACE)   # as Docker declares it
+
+
+@pytest.mark.parametrize("session_cwd", ["/home/user", "/tmp", "/work", "relative/dir", "/no/such/dir", ""])
+def test_what_is_no_host_project_mounts_nothing(stubbed, session_cwd):
+    _, create = created(mount_workspace=True, session_cwd=session_cwd)
+    create(cwd="/home/user", timeout=60)
+    assert mounts() == [] and Recorder.last.opened["cwd"] == "/home/user"
+
+
+def test_directories_that_hold_credentials_are_never_mounted(stubbed, monkeypatch):
+    home = stubbed["tmp"] / "home" / "me"
+    hermes = home / "elsewhere" / "hermes"
+    for d in (hermes / "profiles" / "p", home / "project", stubbed["tmp"] / "home" / "me2"):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(provider_module, "_hermes_home", lambda: str(hermes))
+    _, create = created(mount_workspace=True)
+    for refused in ("/", home.parent, home, hermes.parent, hermes, hermes / "profiles" / "p"):
+        create(cwd=str(refused), timeout=60)
+        assert mounts() == [], refused
+    for allowed in (home / "project", stubbed["tmp"] / "home" / "me2"):
+        create(cwd=str(allowed), timeout=60)
+        assert mounts() == [os.path.realpath(allowed)]
+
+
+def test_a_wildcard_in_a_mounted_path_is_refused(stubbed):
+    """Node reads `*` in --allow-fs-read as a prefix wildcard: it would allow the siblings too."""
+    odd = stubbed["tmp"] / "proj*"
+    odd.mkdir()
+    _, create = created(mount_workspace=True)
+    with pytest.raises(ValueError, match="confine"):
+        create(cwd=str(odd), timeout=60)
+
+
+def test_host_paths_map_into_the_workspace_by_whole_components():
+    assert guest_path("/srv/ws", "/srv/ws") == GUEST_WORKSPACE
+    assert guest_path("/srv/ws/a/b/", "/srv/ws") == f"{GUEST_WORKSPACE}/a/b"
+    assert guest_path("/srv/ws-other", "/srv/ws") is None and guest_path("/srv/ws", "") is None
+    assert _guest_cwd("/srv/ws/a", "/srv/ws") == f"{GUEST_WORKSPACE}/a"
+    assert _guest_cwd("/home/user", "/srv/ws") == GUEST_WORKSPACE
+    assert _guest_cwd("/tmp/x", "") == "/tmp/x"
+    assert _guest_cwd("/home/username", "") == "/home/user"      # not under /home/user
+
+
+def test_a_command_given_a_host_path_starts_in_its_guest_path():
+    """Hermes passes a host directory it does not recognise as one (not /Users or /home) to every
+    command as its cwd."""
+    backend = UnkernelBackend(lambda: None, workspace="/srv/ws")
+    assert backend.prepare("ls", "/srv/ws/a b") == f"cd -- '{GUEST_WORKSPACE}/a b' || exit 1\nls"
+    assert backend.prepare("ls", "/home/user") == "ls"
+    assert UnkernelBackend(lambda: None).prepare("ls", "/srv/ws") == "ls"
 
 
 def test_distro_and_image_override_are_validated(stubbed):
@@ -184,7 +245,7 @@ def test_distro_and_image_override_are_validated(stubbed):
     assert provider._distro(stubbed["image"]) == stubbed["image"]
 
 
-def test_unpinned_version_needs_explicit_trust(stubbed):
+def test_a_version_without_recorded_hashes_is_refused(stubbed):
     provider = make_provider(version="9.9.9")
     with pytest.raises(Exception, match="no recorded hashes"):
         provider._distro(None)
@@ -197,21 +258,44 @@ def test_a_missing_tools_dir_fails_closed(stubbed):
         create(cwd="/home/user", timeout=60)
 
 
-def test_persistent_disk_is_per_task_and_its_directory_is_writable(stubbed):
+def test_a_persistent_disk_is_the_only_one_its_host_can_reach(stubbed):
     sandboxes = stubbed["tmp"] / "sandboxes"
     _, create = created(persistent_disk=True, sandbox_dir=str(sandboxes))
-    create(cwd="/home/user", timeout=60, task_id="../odd task/id")
-    config = Recorder.last.host.config
-    assert config["data_disk"].startswith(os.path.realpath(sandboxes) + os.sep)
-    assert ".." not in os.path.basename(config["data_disk"]) and "/" not in os.path.basename(config["data_disk"])
-    assert "/data/user" in config["setup"]
-    argv = Recorder.last.host.argv
-    assert f"--allow-fs-write={os.path.realpath(sandboxes)}" in argv
+    create(cwd="/home/user", timeout=60, task_id="t1")
+    config, argv = Recorder.last.host.config, Recorder.last.host.argv
+    disk = os.path.join(os.path.realpath(sandboxes), "t1.img")
+    assert config["data_disk"] == disk and "/data/user" in config["setup"]
+    assert [a for a in argv if a.startswith("--allow-fs-write=")] == [f"--allow-fs-write={disk}*"]
+    assert f"--allow-fs-read={os.path.realpath(sandboxes)}" not in argv
+    assert os.stat(sandboxes).st_mode & 0o077 == 0
     # Node's permission model refuses fsync, which the guest's block device needs: the preload stubs
     # it in every thread, and the backend fsyncs the image itself once the guest is down.
-    from unkernel_backend.backend import NOFSYNC_PRELOAD
     assert f"--import={NOFSYNC_PRELOAD}" in argv and f"--allow-fs-read={os.path.realpath(NOFSYNC_PRELOAD)}" in argv
-    assert Recorder.last.data_disk == config["data_disk"]
+
+
+def test_disk_names_are_safe_and_never_shared():
+    assert _disk_id("t1") == "t1"
+    ids = [_disk_id(t) for t in ("a:b", "a_b", "a/b", "../a", "x" * 300, "x" * 301, "", ".")]
+    assert len(set(ids)) == len(ids)
+    assert all("/" not in i and not i.startswith(".") and len(i) < 100 for i in ids)
+
+
+def test_a_disk_in_use_is_refused_until_released(tmp_path):
+    """Two kernels writing one ext4 image would corrupt it."""
+    class Host:
+        boot_ms = 1
+        def start(self): (tmp_path / "d.img").touch()
+        def alive(self): return True
+        def close(self, force=False): pass
+
+    first, second = (UnkernelBackend(Host, data_disk=str(tmp_path / "d.img")) for _ in range(2))
+    first.boot()
+    assert os.stat(tmp_path / "d.img").st_mode & 0o777 == 0o600
+    with pytest.raises(GuestError, match="in use by another session"):
+        second.boot()
+    first.close()
+    second.boot()
+    second.close()
 
 
 def test_no_fsync_preload_without_a_data_disk(stubbed):

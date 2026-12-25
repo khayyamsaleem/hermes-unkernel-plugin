@@ -9,7 +9,9 @@ download them into `UNKERNEL_CACHE_DIR`).
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import time
 
 import pytest
@@ -68,13 +70,47 @@ def test_registry_exposes_the_backend_with_its_classification():
 
 def test_commands_run_in_the_guest_with_the_workspace_mounted_read_only(make_env, tmp_path):
     (tmp_path / "from-host.txt").write_text("host file\n")
-    env = make_env(cwd=tmp_path)
+    env = make_env(cwd=tmp_path, mount_workspace=True)
     assert getattr(env, "_hermes_backend_name", "") == "unkernel"
     result = env.execute("uname -m; id -un; pwd; cat from-host.txt")
     assert result["returncode"] == 0, result
     assert result["output"].split() == ["aarch64", "user", "/work", "host", "file"]
     write = env.execute("echo x > /work/new.txt")
     assert write["returncode"] != 0 and not (tmp_path / "new.txt").exists()
+
+
+@pytest.mark.parametrize("where", ["this-checkout", "tmp"])
+def test_the_terminal_tool_starts_in_the_mounted_session_directory(where, tmp_path, monkeypatch):
+    """Through Hermes's own terminal tool, not the factory. A session directory under /Users or /home
+    (this checkout, usually) is swapped for the backend's default before the provider sees it; one
+    elsewhere is passed to every command as a host path. Both must land in /work, read-only."""
+    from terminal_backends.lifecycle import cleanup_all_environments
+    from tools.terminal_tool import terminal_tool
+
+    if where == "tmp":
+        host, marker = str(tmp_path), "note.txt"
+        (tmp_path / marker).write_text("hi\n")
+    else:
+        host, marker = os.path.dirname(os.path.abspath(__file__)), os.path.basename(__file__)
+    _register(mount_workspace=True, session_cwd=host)
+    monkeypatch.setenv("TERMINAL_ENV", "unkernel")
+    monkeypatch.setenv("TERMINAL_CWD", host)
+    task = f"integration-terminal-tool-{where}"
+
+    def run(command, **kwargs):
+        return json.loads(terminal_tool(command, task_id=task, **kwargs))
+
+    try:
+        first = run(f"pwd; ls {marker}")
+        assert first["exit_code"] == 0 and first["output"].split() == ["/work", marker], first
+        assert run("touch made-in-the-guest")["exit_code"] != 0
+        assert not os.path.exists(os.path.join(host, "made-in-the-guest"))
+        assert run("pwd", workdir=host)["output"].strip() == "/work"
+        assert run("mkdir -p /home/user/sub && cd /home/user/sub")["exit_code"] == 0
+        assert run("pwd")["output"].strip() == "/home/user/sub"      # a cd in the sandbox home carries
+    finally:
+        # Without a session key every task shares the "default" sandbox: release whatever this made.
+        cleanup_all_environments()
 
 
 def test_session_state_exit_codes_and_stdin(make_env):
@@ -114,8 +150,19 @@ def test_no_network_and_no_secrets_in_the_guest(make_env, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-integration-canary")
     env = make_env()
     result = env.execute("timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/80' && echo NET-OPEN || echo blocked; "
-                         "env | grep -c canary; grep -l canary /proc/*/environ 2>/dev/null | wc -l")
+                         "printenv | grep -c canary; grep -l canary /proc/*/environ 2>/dev/null | wc -l")
     assert result["output"].split()[-3:] == ["blocked", "0", "0"], result
+
+
+def test_the_network_never_reaches_this_machines_loopback(make_env):
+    """The guest's gateway can stand for the host's 127.0.0.1; the network setting must not open it."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(0.2)
+        port = server.getsockname()[1]
+        env = make_env(network=True)
+        env.execute(f"for ip in 10.0.2.2 127.0.0.1; do timeout 5 bash -c \"echo hi > /dev/tcp/$ip/{port}\"; done")
+        with pytest.raises(TimeoutError):
+            server.accept()
 
 
 def test_tools_dir_is_on_path_and_read_only(make_env, tmp_path):

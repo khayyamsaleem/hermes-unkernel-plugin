@@ -5,9 +5,9 @@ shell commands inside a Linux guest booted by [unkernel](https://unkernel.dev), 
 compiled to WebAssembly with an emulated aarch64 user space. `terminal`, the file tools and
 `execute_code` all land in that guest instead of on your machine.
 
-There is no Docker daemon, no VM, no cloud account and no credentials. The guest starts with its
-network off and your workspace mounted read-only, the Node process hosting it runs under Node's
-permission model, and unkernel's package and guest images are pinned by hash.
+There is no Docker daemon, no VM, no cloud account and no credentials. By default the guest has no
+network and no host directory, the Node process hosting it runs under Node's permission model, and
+unkernel's package and guest images are pinned by hash.
 
 ```bash
 hermes plugins install khayyamsaleem/hermes-unkernel-plugin
@@ -25,17 +25,9 @@ hermes doctor
   host process sockets while the guest network is off.
 - macOS or Linux. I have not tried Windows.
 
-Switch with `hermes config set terminal.backend unkernel`. Setting `TERMINAL_ENV=unkernel` on its own
-does nothing, because a `terminal.backend` key in `config.yaml` wins over the environment variable.
-`tools/terminal_scope.py` resolves defaults, then `.env`, then the launch overlay, then `config.yaml`.
-I lost an afternoon to that one: my first end-to-end test reported the host's `arm64` and my own
-username and still looked like it passed.
-
-The switch also takes effect in a **new** session, not the one you are in. With `terminal.backend` set
-to `unkernel`, this repo's own test session kept running commands on the host, while a fresh
-`hermes doctor` process resolved the guest immediately and reported the plugin's runtime, cached image
-and isolation rows. So set the backend and start a session, rather than expecting the current one to
-move.
+The switch takes effect in a **new** session. Setting `TERMINAL_ENV=unkernel` on its own does nothing:
+a `terminal.backend` key in `config.yaml` wins over the environment variable. A running gateway keeps
+the plugin version it loaded at startup, for every profile it serves, so restart it after an update.
 
 ## What runs where
 
@@ -43,12 +35,12 @@ move.
 |---|---|
 | `terminal`, `execute_code`, `read_file`, `write_file`, `patch`, `search_files` | Commands run in the guest. The file tools go through `execute()` (`uses_host_filesystem` is off), so they see exactly what the guest sees and never touch the host |
 | Guest | Debian 13 (default) or Alpine, aarch64. PID 1 is unkernel's `kw-init`, so there is no systemd. Hermes's shell needs bash, which only the Debian image has |
-| Boot | 0.3 to 0.5 s to a usable guest on an M1, once the image is verified. The guest then stays resident and a command costs about 30 ms |
+| Boot | About 1 s on an M1 from creating the environment to Hermes's first command, once the image is verified. The guest then stays resident, and a short command costs about 28 ms, the same as on Docker |
 | Session state | Hermes's own: the login snapshot, `export`s and `cd` carry from one command to the next, exactly as on Docker or SSH |
-| Host access | None by default. No host filesystem, no inherited environment, no network |
-| Workspace | The session's working directory, when it is a real host directory (never `/`), is mounted at `/work` read-only |
+| Host access | None by default: no host directory, no inherited environment, no network |
+| Workspace | Opt-in, like Docker's in Hermes: `mount_workspace: true` mounts the session's directory at `/work`, read-only. Your home directory, anything above it, and Hermes's own directory are refused |
 | Persistence | Off by default, so every environment gets a fresh guest. `persistent_disk: true` gives each task its own 4 GiB disk under the active profile's `sandboxes/unkernel/` directory with a durable `/data/user` |
-| Dangerous-command approval | Skipped while the sandbox is read-only and offline, and switched back on as soon as a writable mount or `network: true` is configured |
+| Dangerous-command approval | Skipped while the guest can change nothing outside itself, and back on with a writable mount or `network: true` |
 | Timeouts and `/stop` | The command and its process group are killed (about 15 ms); the guest, its files and its background jobs stay. A guest that dies is replaced on the next command, and Hermes tells the model the environment was recreated |
 | Background processes | Supported: `terminal(background=true)` runs through Hermes's process registry, in a process group of its own |
 | Output | Streamed with flow control: a program that prints faster than Hermes reads is paused, not buffered without bound |
@@ -68,20 +60,26 @@ Hermes stops draining shortly after a process exits. And it has no `pid`: on a w
 kills `proc.pid`'s process tree on the host, where a guest pid would name an unrelated process.
 
 The Node process runs under `node --permission`. It may read only unkernel's package, the guest image,
-its mounts and its own script, and write only a writable workspace and the data-disk directory. It
+its mounts and its own script, and write only a writable workspace and its own session's data disk. It
 cannot start processes or load addons, and with the network off on Node 25+ it cannot open sockets.
-Worker threads, where the kernel and the 9p file server run, inherit all of it: a mount outside the
-allowlist reads as I/O errors, and a host symlink in a mount stays a symlink that is never followed.
-It runs in its own session and shuts the guest down when the plugin's pipe closes, so it never
-outlives Hermes.
+Worker threads, where the kernel and the 9p file server run, inherit all of it. It shuts the guest down
+when the plugin's pipe closes, so it never outlives Hermes, and runs `sync` in the guest first when
+there is a data disk or a writable mount.
+
+Two SDK limits are handled here rather than passed on. `spawn` carries argv and the environment in
+one 64 KiB frame, and Hermes sends every command as `bash -c <script>`, so a script over 48 KiB is
+first written to a private file under the guest's `/tmp` (over stdin, which has no such limit) and
+run from there; a 1 MB heredoc works, where Docker stops at Linux's 128 KiB per argument. And Node's
+permission model refuses `fsync` and `fdatasync` outright, which the SDK's block device needs for
+every guest flush, so with a data disk the host preloads `nofsync.mjs` to make them succeed without
+syncing, and the plugin fsyncs the image itself once the guest is down.
 
 ## Pinned downloads
 
-unkernel's CLI resolves its runtime at run time: `npx` asks the registry, and every boot downloads
-the release's `distros.json` and checks the image against whatever that file says that day. This
-plugin records, per unkernel version, the npm package's sha512 integrity and each image's size and
-sha256 (`unkernel_backend/assets.py`, `PINS`). It downloads each file once, refuses any that does not
-match, and boots the guest from the verified local copy, so a boot needs no network at all.
+The plugin records, per unkernel version, the npm package's sha512 integrity and each image's size and
+sha256 (`unkernel_backend/assets.py`, `PINS`). It downloads each file once and refuses any that does
+not match; a version without recorded hashes does not run. The package is checked when it is unpacked,
+an image each time a Hermes process first uses it. After that a boot needs no network.
 
 For a host that should not download anything at run time (an image build, an offline machine),
 prepare the files ahead of time and point `assets_dir` at them. The script needs only Python:
@@ -93,48 +91,40 @@ hermes config set terminal.unkernel_assets_dir /srv/unkernel-assets
 
 ## Isolation, field-tested
 
-`bench/edge_cases.py` runs 30 adversarial probes. The full table is in
-[bench/RESULTS.md](bench/RESULTS.md); here is the containment part, with "host" meaning this machine
-with no sandbox and "docker" meaning `alpine` under OrbStack with `--network none`.
+`tests/bench/edge_cases.py` runs adversarial probes through Hermes's own environment factory; the full
+list is in [RESULTS.md](tests/bench/RESULTS.md). What holds:
 
-| Probe | Host | Docker | unkernel |
-|---|---|---|---|
-| Planted canary in the real `$HOME` | read it | unreadable | unreadable |
-| Host home listing | full (`.aws`, `.ssh`, and the rest) | invisible | invisible (`/Users` does not exist) |
-| Environment inherited from the host | ~107 vars | 5 | ~15 |
-| Identity | your user | root (uid 0) | `user` (uid 1000) |
-| Read a root-only directory (`/root`) | n/a | yes | `Permission denied` |
-| Write to `/` | no | yes | no |
-| Network | internet and localhost | none | none with `--no-net` |
-| Guest to host loopback | n/a | n/a | reachable when the network is on: the documented gateway `10.0.2.2` is host `127.0.0.1` |
-
-What holds, as far as I can tell:
-
-- The read-only mount resists writing. `touch /work/x` fails, and so does an elevation attempt with
-  `mount -o remount,rw` followed by another write. The host directory comes out untouched.
-- The host canary is unreadable and the host environment is not inherited.
-- A runaway guest stays bounded. `--cpus 2` caps the guest process at about two cores, and `mem_mb`
-  holds: the guest never grows past it and the kernel does not panic. Do not wait for a clean `Killed`
-  message though, since a probe expecting one has also seen the command hit its timeout instead.
-- Two environments cannot see each other's files.
+- **The host is out of reach.** A planted canary file is unreadable, a planted secret in Hermes's
+  environment appears nowhere in the guest, and with the network off a TCP connect fails.
+- **The network is not this machine.** With `network: true` the guest reaches the internet and, like a
+  Docker container, your LAN, but never a service listening on the host's `127.0.0.1`.
+- **A read-only workspace stays read-only**, also against `sudo mount -o remount,rw` in the guest. In a
+  writable one, a guest symlink cannot redirect a write outside it.
+- **The Node host is confined.** A probe given the host's exact flags could not read or write a host
+  file, start a process or open a socket, from the main thread or a worker.
+- **Sessions are separate.** Two guests cannot see each other's files, each host can reach only its own
+  data disk, and a disk already in use is refused rather than mounted twice.
+- **A runaway guest stays bounded** by `cpus` and `mem_mb`, and a timeout kills the command's whole
+  process group.
 
 What I would not rely on:
 
-- **aarch64 only, with one escape hatch.** x86_64 binaries, Docker images and npm native prebuilds do
-  not run. Static x86_64 binaries can be made to run if you install an emulator in the guest first
-  (`qemu-x86_64` from Alpine's community repo, needs the network), and dynamically linked ones still
-  cannot. This is the limit that bites, so keep the backend opt-in rather than your default.
+- **aarch64 only.** x86_64 binaries, Docker images and npm native prebuilds do not run. Static x86_64
+  binaries do once `qemu-user` is installed in the guest (needs the network and a data disk).
 - **No systemd.** PID 1 is `kw-init`; services and units are not a thing here.
-- **CPU-bound work is slow**, roughly 10× slower than an `alpine` container and 100× slower than
-  native. Numbers below.
+- **The root and `/tmp` live in RAM**, half of `mem_mb` each, so a big install fills them
+  (`qemu-user` does: "No space left on device" in a 1 GiB guest). `persistent_disk` moves the root's
+  writable layer onto a 4 GiB disk.
+- **CPU-bound work is slow**, 8 to 20 times slower than in Docker. Numbers below.
 - **No Bot Desktop or browser in the guest.** Those follow the terminal only into a backend with an
   `exec_prefix()` (`supports_streams`), and this one is a `ScriptBackend`.
-- **The `--data` disk is root-owned upstream.** `/data` is mode 755 owned by root, so `touch /data/x`
-  fails as the guest user. The backend chowns `/data/user` at boot to work around it, and the details
-  are in [docs/UPSTREAM-FINDINGS.md](docs/UPSTREAM-FINDINGS.md).
-- **vsock is how commands arrive.** With the network off, `/dev/vsock` is the guest's one channel
-  to the host: the SDK's command server (`kwtty`) and the 9p mounts. Nothing else listens on the host
-  side.
+- **Symlinks cannot be created in a writable workspace** while the host is confined. Node's permission
+  model allows `fs.symlink` only with unrestricted read and write, so the guest sees `Input/output
+  error`. Symlinks elsewhere in the guest are fine. Set `node_permissions: false` for a workspace
+  that needs them (`npm install` bin links, for one).
+- **A data disk under the permission model is durable once the guest shuts down**, not at every
+  guest flush: Node will not fsync, so the plugin does it after shutdown. A host power cut
+  mid-session can lose recent writes; a crash of the guest, Node or Hermes cannot.
 - **The trust boundary is unkernel's wasm module and its Node glue**, which is young and unaudited.
   The permission model narrows what a guest that escaped into the Node process could touch, but
   treat this as a throwaway box, not as a hardened sandbox for hostile code. For that, use the
@@ -142,99 +132,34 @@ What I would not rely on:
 
 ## Performance
 
-Measured on a MacBook Air M1, macOS 27.2.1, Node 25, the alpine image already cached, guest at
-`--cpus 2 --mem 1024`. Median of three runs, in seconds. Method and raw JSON in
-[bench/RESULTS.md](bench/RESULTS.md).
+Measured on a MacBook Air M1 with Node 25: this backend and Hermes's own Docker backend (OrbStack,
+`debian:trixie-slim`), both built by Hermes's environment factory at 2 CPUs and 1 GiB, so both
+include Hermes's per-command machinery. Seconds; the full table and method are in
+[RESULTS.md](tests/bench/RESULTS.md).
 
-| Workload | Host | docker alpine | unkernel, boot per command | unkernel, resident guest |
-|---|---|---|---|---|
-| `echo hi` | 0.01 | 0.28 (cold container) | 4.4 | 1.8 once, then 0.03 to 0.10 |
-| `seq 1 200000 \| wc -l` | | | | 0.65 |
-| 2M-int awk sum | 0.10 | 1.31 | ~12 | 12.4 |
-| `apk add python3` then a 2M python sum | 0.07 (preinstalled) | 1.72 | 15.2 | |
+| Workload | unkernel | Docker |
+|---|---|---|
+| Create the environment, then the first command | 1.12 | 0.42 |
+| `echo hello` (and any short command) | 0.028 | 0.028 |
+| 300 KB on stdin, a 1 MiB write and read, 100k lines of output | 0.03 to 0.04 | 0.03 |
+| `grep -rl` over 200 files, 200 processes plus `wait` | 0.10 | 0.03 to 0.04 |
+| sha256 of 64 MiB | 0.60 | 0.07 |
+| `seq 1 1000000 \| sort -n` | 3.66 | 0.23 |
+| 200k-iteration bash loop | 20.7 | 1.05 |
+| `apt-get update` and install `jq` (network on) | 19.1 | 3.1 |
 
-Two things fall out of that table. Keep the guest resident, because booting per command is 50 to 60
-times more expensive. And keep compute-heavy work out of it.
+Short commands cost the same as on Docker, because the cost is Hermes's own wrapper. Shell work,
+file work, pipes and process fan-out stay within about 3x. CPU-bound work is 8 to 20 times slower
+under emulation, so keep builds, compilers and benchmarks on Docker or the host.
 
-Split by what it is good at, in the resident guest: `echo` 0.08 s, a 1 MiB write and read 0.17 s,
-`grep -rl` across 200 files 0.19 s, 200 processes plus `wait` 0.20 s, `seq 1e5 | wc -l` 1.9 s,
-sha256 over 64 MiB 3.2 s, `gzip -9` over 8 MiB 2.3 s, `apk add jq` 6.3 s.
-
-What it is bad at: `sort` over a million numbers takes 20.6 s, a 2M-int `awk` sum takes 12 to 35 s,
-and anything x86_64 does not run at all.
-
-## Compiled payloads: build outside, mount in
-
-A toolchain install is the slowest thing to do in the guest: Debian 13 took roughly ten minutes to
-unpack Go, gcc and libblkid-dev at emulated speed, and another fifteen went into the first build
-compiling the standard library into `GOCACHE`. Neither cost is necessary when the binary already
-exists elsewhere. `--mount` is a plain host-directory mount, so anything in that directory at boot is
-simply there and the guest only has to run it.
-
-```bash
-mkdir -p /tmp/guest-bin
-docker run --rm --platform linux/arm64 -v "$PWD":/src -v /tmp/guest-bin:/out -w /src debian:13 \
-  sh -c 'apt-get update -qq && apt-get install -y -qq golang-go gcc libblkid-dev pkg-config \
-    && go build -o /out/blkidscan ./cmd/blkidscan'
-
-npx -y unkernel --distro debian --mount /tmp/guest-bin:/tools:ro \
-  --input '{3}/tools/blkidscan /dev/wda\n{1}poweroff\n'
-```
-
-Mounts are fixed at boot, so decide the directory before starting a guest; there is no way to add
-files to a running one. The backend itself offers only `/work`, plus `/data/user` when
-`persistent_disk` is on.
-
-Three things decide whether a mounted binary runs:
-
-- **Architecture.** `linux/arm64`, built in an arm64 container rather than cross-compiled.
-- **ABI.** Build against the guest's distro, as above, or link statically. A binary linked against a
-  newer glibc can fail on symbol versions, and every shared library it needs must exist in the image.
-  The guest carries glibc, libblkid, libcryptsetup and the usual base libraries.
-- **Writability.** Keep `:ro`. Without it the mount is read-write and writes land in the host
-  directory (verified), which is what you want for results and not what you want for a source tree.
-
-That read-write mount is also the cheapest way to get results out of a run: one file per case, read on
-the host afterwards. Scraping the console instead needs a sentinel after every command, because a
-second line typed into the guest is echoed but not executed, and one command that waits on a prompt
-silences the run until its timeout. The CLI takes a `--mount` per directory, so a read-only source
-tree next to a read-write results directory works there. This backend has the single `/work` mount,
-writable only when `workspace_writable` is on, which re-arms dangerous-command approvals.
-
-### `tools_dir`: payloads on PATH, with the network still off
-
-`tools_dir` is the backend's second mount: a host directory mounted read-only at `/opt/tools`, whatever
-`workspace_writable` says. At boot, everything in its `bin/` is linked into `~/.local/bin`, which is
-already on the guest's PATH, so the tools are found with no `export`. A configured `tools_dir` that does not exist fails environment creation, so a guest
-never boots silently without it.
-
-This is how `execute_code` gets a `python3` in an offline guest: neither image ships one, and
-`execute_code` needs it on PATH. A standalone aarch64 build from
-[python-build-standalone](https://github.com/astral-sh/python-build-standalone) runs as is on the
-Debian image (it links against glibc, so not on Alpine), and wheels can be cross-installed from any
-host with pip:
-
-```bash
-mkdir -p tools/bin
-curl -fsSL "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-unknown-linux-gnu-install_only.tar.gz" \
-  | tar -xz -C tools                      # check the release's sha256 first
-printf '#!/bin/sh\nexec /opt/tools/python/bin/python3 "$@"\n' > tools/bin/python3 && chmod 755 tools/bin/python3
-pip install --target tools/python/lib/python3.13/site-packages --only-binary=:all: \
-  --platform manylinux_2_28_aarch64 --platform manylinux2014_aarch64 --python-version 3.13 \
-  numpy sympy
-hermes config set terminal.unkernel_distro debian
-hermes config set terminal.unkernel_tools_dir "$PWD/tools"
-```
-
-Measured on a Ryzen 5 5600X, Debian guest, `--cpus 2 --mem 2048`, Node 26: `python3` starts in under a
+With a `tools_dir` holding a standalone CPython and wheels (see below), measured on a Ryzen 5 5600X,
+Debian guest, 2 CPUs and 2 GiB, Node 26: `python3` starts in under a
 second, `import numpy` plus a small sum takes about 6 s, a `sympy.factor` about 2 s, and
 `touch /opt/tools/x` fails with `Read-only file system`.
 
 ## When this is the wrong backend
 
-The guest cannot do everything, so the plugin says so in three places: the environment description the
-model always sees, the lines `hermes setup` prints, and the bundled skill. That skill carries this
-table.
+The environment description the model always sees says this in short; the bundled skill carries the table.
 
 | The task needs | Use instead | Switch with |
 |---|---|---|
@@ -245,14 +170,6 @@ table.
 | A long-lived remote box with your own tooling | SSH | `hermes config set terminal.backend ssh` |
 | This machine, no sandbox at all | local | `hermes config set terminal.backend local` |
 
-One caveat about how that advice reaches the model: a plugin-bundled skill is not in the system
-prompt's skill index, so it only loads if something asks for it. The environment description is what
-the model always has, which is why the short version lives there too.
-
-`bench/capability_probes.py` tests the "bad at" list instead of asserting it. It checks for a service
-manager, cgroup v2 writability, running an x86_64 binary through `qemu-user`, and whether a shell
-background job outlives the command that started it. Results land in `bench/capabilities-*.json`.
-
 ## Configuration
 
 Set these with `hermes plugins config unkernel`, or as `terminal.unkernel_*` keys in `config.yaml`,
@@ -261,17 +178,16 @@ or as `UNKERNEL_*` in the environment.
 | Key | Default | Effect |
 |---|---|---|
 | `distro` | `debian` | `debian` (78 MB image) or `alpine` (4 MB, needs a bash in `tools_dir/bin`) |
-| `version` | `0.2.0-261127-3b71fa5` | The unkernel release; its package and image hashes are recorded in the plugin |
-| `allow_unpinned` | `false` | Allow a version without recorded hashes, trusting npm's integrity and the release's `distros.json` as they are at download time |
+| `version` | `0.2.0-261127-3b71fa5` | The unkernel release. Only versions whose hashes are recorded in the plugin run |
 | `assets_dir` | `""` | Read-only directory of prepared runtime files (`assets.py fetch`), read first and never written |
 | `cache_dir` | `""` (active profile's `cache/unkernel`) | Where missing runtime files are downloaded |
-| `node_permissions` | `true` | Run the Node host under Node's permission model |
+| `node_permissions` | `true` | Run the Node host under Node's permission model. Off, the host may read and write anything you can, but a writable workspace can hold symlinks and a data disk is fsynced at every guest flush |
 | `mem_mb` | `1024` | Guest memory, at most 4096. Allocations past it are OOM-killed inside the guest |
 | `cpus` | `1` | Guest CPUs. More than one boots the SMP kernel built from the bundle's patch |
-| `network` | `false` | Guest network. With it on, the guest can also reach the host's loopback, so dangerous-command approvals stay on |
-| `mount_workspace` | `true` | Mount the session's working directory at `/work` |
-| `workspace_writable` | `false` | Read-write mount. Turning it on also turns dangerous-command approvals back on |
-| `persistent_disk` | `false` | Per-task 4 GiB disk under `sandbox_dir`, with a durable `/data/user` |
+| `network` | `false` | Guest network. On, the guest reaches the internet and your LAN (never the host's loopback), and dangerous-command approvals stay on |
+| `mount_workspace` | `false` | Mount the session's directory at `/work`, read-only |
+| `workspace_writable` | `false` | Make that mount writable, which also turns dangerous-command approvals back on |
+| `persistent_disk` | `false` | Per-task 4 GiB disk under `sandbox_dir`, with a durable `/data/user` (synced at shutdown; see the limits above) |
 | `sandbox_dir` | `""` (active profile's `sandboxes/unkernel`) | Where those disks live |
 | `tools_dir` | `""` | Host directory mounted read-only at `/opt/tools`, its `bin/` linked onto PATH at boot. A configured directory that is missing fails environment creation |
 
@@ -295,8 +211,7 @@ address.
   Node's permission model unless `node_permissions` is off.
 - No self-updater. The catalog pins this repository by commit SHA and the runtime by version, so
   moving either is a deliberate commit or PR.
-- No host paths are written. With `mount_workspace: true` the mount stays read-only unless you change
-  `workspace_writable`.
+- No host paths are written outside Hermes's own directory unless you set `workspace_writable`.
 
 ## Development
 
@@ -310,18 +225,16 @@ python -m venv --system-site-packages .venv-hermes && .venv-hermes/bin/pip insta
 .venv-hermes/bin/python -m pytest -q             # host protocol, backend under TransportShell, provider, assets
 UNKERNEL_RUN_INTEGRATION=1 UNKERNEL_ASSETS_DIR=/srv/unkernel-assets \
   .venv-hermes/bin/python -m pytest -q tests/test_hermes_integration.py   # a real guest, through Hermes's factory
-.venv-hermes/bin/python tests/verify_backend.py  # the same wiring, as a checklist
 hermes plugins validate .                        # the catalog admission gate
 ```
 
-`tests/fake_host.py` speaks host.mjs's protocol but runs programs on this machine, so the tests can
-drive the process handle, flow control, kills, boot failures and a host that dies, and run Hermes's
-real `TransportShell` on top: exports and `cd` carried between commands, a timeout that leaves the
-guest up, background processes, and a dead guest replaced with `environment_recreated` set. The
-integration tests boot a real guest under the permission model.
+`tests/fake_host.py` speaks host.mjs's protocol but runs programs on this machine, so the unit tests run
+Hermes's real `TransportShell` without a guest. The integration tests boot one, under the permission
+model, through Hermes's factory and its terminal tool.
 
-`bench/` holds the measurements and adversarial probes from the console-driven 0.1 series, run
-against the unkernel CLI directly.
+`tests/bench/` holds the rest: `measure.py` (this backend against Hermes's Docker backend),
+`edge_cases.py` (adversarial probes, exit 1 on any bug), `capability_probes.py` (the "bad at" list) and
+`live_use.sh` (real agent sessions with your model, in a throwaway Hermes home).
 
 ## Layout
 
@@ -334,10 +247,11 @@ unkernel_backend/
   backend.py               the ScriptBackend, the guest spec and the confined node command line
   host.py                  the plugin's side of host.mjs: GuestHost and the process handle
   host.mjs                 boots the guest with unkernel's SDK and runs commands over vsock pipes
+  nofsync.mjs              preload for a confined host with a data disk (Node refuses fsync)
   assets.py                pinned, verified downloads of the package and images (stdlib only)
 skills/unkernel-sandbox/   the skill the agent loads on demand
-bench/                     use-case matrix, adversarial probes, capability probes, raw results
-tests/                     fake host, unit tests, the real-guest integration tests and the verifier
+tests/                     unit tests on a fake host, integration tests on a real guest
+tests/bench/               measurements, adversarial and capability probes, live sessions, RESULTS.md
 docs/UPSTREAM-FINDINGS.md  what the probes proved about upstream unkernel
 ```
 

@@ -1,19 +1,30 @@
 # What the probes proved about upstream unkernel
 
-Everything below came out of `bench/edge_cases.py`, `bench/capability_probes.py`, or a unit test that
+Everything below came out of `tests/bench/edge_cases.py`, `tests/bench/capability_probes.py`, or a test that
 caught a real guest misbehaving. Each entry is a minimal, reproducible statement about unkernel
 `0.2.0-261127-3b71fa5` on macOS 27.2.1 and Node 25.
+
+Findings 1, 2 and 8 are about the guest console, which the 0.1 series drove by typing commands and
+scraping output. Since 0.2 the plugin runs commands through the SDK's `spawn` instead and never
+touches the console, so they no longer apply to it; they stay here because they apply to anyone
+driving the CLI. Findings 9 to 14 come from the 0.2 rework.
 
 | # | Finding | Class | Status in this plugin |
 |---|---|---|---|
 | 1 | The shell prompt carries no trailing newline | Console protocol | Handled: the driver reads bytes (`os.read`), never lines |
 | 2 | Every input line is echoed when the shell reads it | Console protocol | Handled: the completion marker is assembled from two quoted pieces so the echo cannot contain it |
 | 3 | The `--data` disk is root-owned (mode 755), so the guest user cannot write `/data` | Upstream UX bug | Worked around: `/data/user` is chowned at boot |
-| 4 | `/dev/vsock` is visible to guest code even with `--no-net` | Sandbox channel | Documented. `--no-vsock` exists upstream but this backend does not use it, because the SDK's `vm.connect()` needs it |
+| 4 | `/dev/vsock` is visible to guest code even with `--no-net` | Sandbox channel | Documented. It is also how commands arrive now (the SDK's `kwtty`), so it stays open |
 | 5 | An allocation past `--mem` is OOM-killed inside the guest | Verified, with a caveat | Relied on: `mem_mb` is a cap and the kernel does not panic, though the kill is not always reported as `Killed` (see below) |
 | 6 | `--cpus N` really bounds the guest's host CPU use | Verified good | Relied on: the 2-CPU default keeps a runaway bounded |
 | 7 | Emulated sha256 and awk output is bit-identical to the host's, the guest clock matches the host to the second, and UTF-8 round-trips (astral plane included) | Verified good | n/a |
-| 8 | Input typed before the prompt is up is not lost | Verified good | The driver still waits for the prompt, but this is why a fast driver is safe |
+| 8 | Input typed before the prompt is up is not lost | Verified good | No longer used (0.2 does not type into the console) |
+| 9 | `spawn` carries argv and the environment in one `kwtty` OPEN frame of at most 64 KiB | SDK limit | Worked around: a script over 48 KiB is written to a private file in the guest and run from there |
+| 10 | The file block device answers every guest flush with `fdatasync`, and `createImageFromKwsparse` fsyncs, both refused by Node's permission model | SDK vs. Node | Worked around: a preload makes them no-ops in every thread, and the plugin fsyncs the image itself after shutdown |
+| 11 | `stop()` does not tell the guest, so unflushed disk writes are lost | Documented upstream | Handled: the host runs `sync` in the guest and the SDK's `sync()` before `stop()` |
+| 12 | `fetchDistro` re-reads `distros.json` from GitHub on every boot and trusts it | Supply chain | Handled: images and the npm package are pinned by hash in `assets.py` |
+| 13 | The bundled kernel is uniprocessor; SMP needs `smpKernelFromBundle`, exported only from an internal chunk | SDK surface | Used, under an exact version pin, so `cpus` means what it says |
+| 14 | The Alpine image has no `bash`, and Debian's `/bin/sh` (dash) rejects `kill -KILL -- -PGID` | Images | Debian is the default (Hermes's shell needs bash); group kills use `kill -9 -PGID` |
 
 ## 1. The prompt has no trailing newline
 
@@ -80,7 +91,7 @@ one. The CLI's `--no-vsock` closes it.
 
 ## There is no service manager, and you cannot add one
 
-`bench/capability_probes.py` checks this per distro instead of repeating the claim:
+`tests/bench/capability_probes.py` checks this per distro instead of repeating the claim:
 
 ```
 alpine:  systemd binary: none   systemctl: none   unit files: 0    PID 1: init
@@ -119,7 +130,7 @@ in on its own in one run, returned exit 0 on the next attempt, and worked first 
 that. Installing `qemu-x86_64` (Alpine community, 11.9 MiB) and invoking it explicitly is the reliable
 route, and it runs statically linked x86_64 binaries every time. Dynamically linked ones still need
 x86_64 libraries, which the guest does not have. Numbers and exact commands in
-[../bench/RESULTS.md](../bench/RESULTS.md).
+[../tests/bench/RESULTS.md](../tests/bench/RESULTS.md).
 
 ## Other things that are good to lean on
 
@@ -139,3 +150,50 @@ x86_64 libraries, which the guest does not have. Numbers and exact commands in
   echo late > /tmp/bg.txt' &` was still there ten seconds later. Hermes'
   `terminal(background=true)` is still a separate matter, since it wants process handles this
   environment cannot hand back.
+
+## 9. `spawn` frames hold 64 KiB
+
+```
+>>> env.execute("echo " + "b" * 120_000 + " | wc -c")
+unkernel: kwtty: the OPEN frame would be 121141 bytes (at most 65535); pass less environment
+```
+
+The SDK sends a process's argv and environment to the guest's `kwtty` in one frame. Hermes runs every
+command as `bash -c <script>`, and a model writing a file with a heredoc passes 64 KiB easily, so this
+is not a corner case. Docker's own limit is Linux's 128 KiB per argument (`exec: "bash": argument
+list too long` at 200 KB). The plugin writes a script over 48 KiB to a mode-600 file under `/tmp` in
+one spawn (the script goes over stdin, which has no such limit), then runs `bash <file>`; the file's
+first line removes it. A 1 MB heredoc then works.
+
+## 10. The file block device needs `fdatasync`, which Node's permission model refuses
+
+```
+$ node --permission --allow-fs-read=$D --allow-fs-write=$D -e "fs.fdatasyncSync(fs.openSync('$D/x','w'))"
+Error: fdatasync API is disabled when Permission Model is enabled.      # fsync likewise, whatever the allowlist
+
+# in the guest, with a data disk:
+[host] block: wdb op 2 @...: fdatasync API is disabled when Permission Model is enabled.
+EXT4-fs (wdb): I/O error while writing superblock
+EXT4-fs (wdb): mount failed
+```
+
+Node disables fsync and fdatasync outright under `--permission`; no flag grants them. The SDK's file
+disk answers each guest flush with `fdatasync`, so ext4 cannot even mount the data disk, and
+`createImageFromKwsparse` fsyncs a new image before renaming it into place. Under the permission
+model the plugin preloads `nofsync.mjs` (only when a data disk is configured), which turns both into
+no-ops in the host and every worker thread. Guest writes still reach the host OS through `write(2)`,
+and the plugin, which is not confined, fsyncs the image once the guest has shut down. What is lost is
+durability against a host power cut mid-session, not against a crash of the guest, Node or Hermes.
+Set `node_permissions: false` if that trade is wrong for you.
+
+A related Node rule, not unkernel's: `fs.symlink` needs unrestricted read and write under the
+permission model, so the SDK's 9p server cannot create a symlink in a mounted workspace (the guest
+sees `EIO`). Symlinks anywhere else in the guest are unaffected.
+
+## 11. `stop()` loses what the guest has not flushed
+
+The SDK documents it: "There is no clean shutdown: the guest is not told, so unflushed disk writes
+are lost." A file written to the data disk just before cleanup was gone in the next environment. The
+host now runs `/bin/sync` in the guest, then the SDK's `sync()`, before `stop()`, each with a short
+deadline so a wedged guest still goes down.
+

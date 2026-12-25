@@ -30,7 +30,6 @@ import tempfile
 import urllib.request
 
 NPM_TARBALL = "https://registry.npmjs.org/unkernel/-/unkernel-{version}.tgz"
-NPM_METADATA = "https://registry.npmjs.org/unkernel/{version}"
 RELEASE_FILE = "https://github.com/pithings/unkernel/releases/download/v{version}/{file}"
 
 #: Recorded from the npm registry and the GitHub release, and matched against copies fetched
@@ -56,29 +55,11 @@ class AssetError(RuntimeError):
     """A runtime file is missing, does not match its recorded hash, or cannot be fetched."""
 
 
-def _fetch_json(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=60) as r:  # noqa: S310 (fixed https URLs)
-        return json.load(r)
-
-
-def pins_for(version: str, *, allow_unpinned: bool = False) -> dict:
-    """The recorded hashes for *version*; for another version only with *allow_unpinned*, which
-    takes npm's integrity and the release's ``distros.json`` as they are today."""
-    if version in PINS:
-        return PINS[version]
-    if not allow_unpinned:
-        raise AssetError(
-            f"unkernel {version} has no recorded hashes in this plugin (known: {', '.join(PINS)}). "
-            "Use a pinned version, or set allow_unpinned to trust npm's integrity and the "
-            "release's own distros.json for it.")
-    try:
-        integrity = _fetch_json(NPM_METADATA.format(version=version))["dist"]["integrity"]
-        index = _fetch_json(RELEASE_FILE.format(version=version, file="distros.json"))
-    except Exception as exc:
-        raise AssetError(f"cannot look up unkernel {version}'s hashes: {exc}") from exc
-    distros = {d["name"]: {"file": d["file"], "size": int(d["size"]), "sha256": d["sha256"]}
-               for d in index.get("distros", [])}
-    return {"package": integrity, "distros": distros}
+def pins_for(version: str) -> dict:
+    """The recorded hashes for *version*. There is no way to run one without them."""
+    if version not in PINS:
+        raise AssetError(f"unkernel {version} has no recorded hashes in this plugin (known: {', '.join(PINS)})")
+    return PINS[version]
 
 
 def _download(url: str, dest: str) -> None:
@@ -154,10 +135,9 @@ def _package_ok(directory: str, integrity: str) -> bool:
             and os.path.isfile(os.path.join(directory, "dist", "unkernel.wasm")))
 
 
-def package_dir(version: str, *, cache_dir: str, assets_dir: str = "", allow_unpinned: bool = False,
-                fetch: bool = True) -> str:
+def package_dir(version: str, *, cache_dir: str, assets_dir: str = "", fetch: bool = True) -> str:
     """A verified, unpacked copy of the ``unkernel`` package for *version* (its ``package/``)."""
-    integrity = pins_for(version, allow_unpinned=allow_unpinned)["package"]
+    integrity = pins_for(version)["package"]
     for root in (assets_dir, cache_dir):
         if root:
             candidate = os.path.join(root, version, "package")
@@ -196,9 +176,9 @@ def package_dir(version: str, *, cache_dir: str, assets_dir: str = "", allow_unp
 
 
 def distro_image(version: str, name: str, *, cache_dir: str, assets_dir: str = "",
-                 allow_unpinned: bool = False, fetch: bool = True) -> str:
+                 fetch: bool = True) -> str:
     """A verified guest image for distro *name* of unkernel *version*: its path."""
-    distros = pins_for(version, allow_unpinned=allow_unpinned)["distros"]
+    distros = pins_for(version)["distros"]
     pin = distros.get(name)
     if pin is None:
         raise AssetError(f"unkernel {version} has no distro {name!r} (it has: {', '.join(distros)})")

@@ -65,7 +65,7 @@ def test_exit_is_reported_only_after_all_output(host):
     proc = host.spawn(["bash", "-c", "head -c 3000000 /dev/zero | tr '\\0' x; echo END"])
     data = hermes_drain(proc)
     assert data.endswith(b"END\n") and len(data) == 3000004
-    assert proc.poll() == 0
+    assert proc.wait(5) == 0
 
 
 def test_a_slow_reader_pauses_the_program_instead_of_buffering_everything(host, monkeypatch):

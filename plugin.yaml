@@ -10,8 +10,8 @@ description: >
   Local, daemonless terminal backend: the terminal, file and code tools run inside an aarch64
   Linux guest booted by unkernel (a Linux kernel compiled to WebAssembly) in an unprivileged
   Node process confined by Node's permission model. There is no Docker daemon, no VM, no cloud
-  account and no credentials. unkernel's package and guest images are pinned by hash. The guest
-  network is off and the workspace is mounted read-only by default. Select it with
+  account and no credentials. unkernel's package and guest images are pinned by hash. By default the
+  guest has no network and no host directory. Select it with
   `hermes config set terminal.backend unkernel`.
 requires_hermes: ">=1.0.8"
 platforms: [linux, macos]
@@ -35,16 +35,8 @@ config_schema:
     default: "0.2.0-261127-3b71fa5"
     label: unkernel version
     description: >
-      The unkernel release to run. The plugin records each known version's npm integrity and
-      guest image hashes, downloads them once and refuses anything that does not match. Another
-      version needs allow_unpinned.
-  allow_unpinned:
-    type: bool
-    default: false
-    label: Allow an unpinned version
-    description: >
-      Trust npm's integrity and the GitHub release's distros.json, as they are at download time,
-      for a version this plugin has no recorded hashes for.
+      The unkernel release to run. Only versions whose npm integrity and image hashes are recorded in
+      the plugin run; anything that does not match is refused.
   assets_dir:
     type: str
     default: ""
@@ -52,7 +44,7 @@ config_schema:
     description: >
       A read-only directory of verified runtime files, made ahead of time with
       `python3 -I unkernel_backend/assets.py fetch --dest DIR` (an image build, an offline host).
-      Read first and never written; files are still checked against the recorded hashes.
+      Read first and never written.
   cache_dir:
     type: str
     default: ""
@@ -67,7 +59,7 @@ config_schema:
     description: >
       Run the Node process that hosts the guest under Node's permission model: it may read only
       unkernel's package, the guest image, its mounts and its own script; write only a writable
-      workspace and the data disk directory; start no processes and load no addons; and, with the
+      workspace and its own data disk; start no processes and load no addons; and, with the
       network off on Node 25+, open no sockets. A defence against a guest escaping into the host
       runtime; turn it off only to debug.
   mem_mb:
@@ -86,16 +78,16 @@ config_schema:
     default: false
     label: Guest network
     description: >
-      Off by default. Turn it on and the guest reaches both the internet and the host's loopback
-      (the documented guest gateway 10.0.2.2 is host 127.0.0.1), so turning this on also keeps
-      Hermes's dangerous-command approvals on. Enable it only for work like `apt install` that needs it.
+      Off by default. On, the guest reaches the internet and your LAN, never services listening on this
+      machine's loopback, and Hermes's dangerous-command approvals stay on. Enable it for work like
+      `apt install`.
   mount_workspace:
     type: bool
-    default: true
+    default: false
     label: Mount the workspace
     description: >
-      Mounts the session's working directory at /work inside the guest, when it is a real host
-      directory (never /).
+      Off by default, like Docker's in Hermes. On, the session's directory is mounted at /work,
+      read-only. Your home directory, anything above it and Hermes's own directory are never mounted.
   workspace_writable:
     type: bool
     default: false

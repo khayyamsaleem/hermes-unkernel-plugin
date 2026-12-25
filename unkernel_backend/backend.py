@@ -9,6 +9,7 @@ contract Hermes's other remote backends meet.
 
 from __future__ import annotations
 
+import fcntl
 import functools
 import logging
 import os
@@ -20,7 +21,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from agent.terminal_env_provider import ScriptBackend, ShellScript
 
@@ -64,6 +65,19 @@ def find_node() -> str | None:
     return shutil.which("node")
 
 
+def under(path: str, root: str) -> bool:
+    """Whether *path* is *root* or inside it (``/home/username`` is not under ``/home/user``)."""
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def guest_path(path: str, workspace: str) -> str | None:
+    """The guest path of a host path in the mounted *workspace*, else None."""
+    if not workspace or not path:
+        return None
+    path, workspace = os.path.normpath(path), os.path.normpath(workspace)
+    return GUEST_WORKSPACE + path[len(workspace):] if under(path, workspace) else None
+
+
 @dataclass
 class GuestSpec:
     """Everything one guest boot needs; paths are host paths, already verified to exist."""
@@ -77,7 +91,6 @@ class GuestSpec:
     workspace: str = ""
     workspace_writable: bool = False
     data_disk: str = ""
-    extra_reads: list[str] = field(default_factory=list)
 
     def mounts(self) -> list[dict]:
         # Resolved paths throughout: Node's permission model checks the resolved path, so a mount
@@ -122,14 +135,14 @@ class GuestSpec:
 
 def node_argv(node: str, spec: GuestSpec, *, permissions: bool, major: int | None) -> list[str]:
     """``node [permission flags] host.mjs``. Under the permission model the host may read only the
-    package, the image, its mounts and its own script, write only a writable workspace and the
-    data disk's directory, start no child processes, load no addons and (network off, Node 25+)
-    open no sockets. Worker threads inherit all of it."""
+    package, the image, its mounts and its own script, write only a writable workspace and its own
+    data disk, start no child processes, load no addons and (network off, Node 25+) open no
+    sockets. Worker threads inherit all of it."""
     argv = [node]
     if major is not None and major >= 22:
         argv.append("--disable-warning=SecurityWarning")  # the --allow-worker notice, every boot
     if permissions:
-        reads = [HOST_SCRIPT, spec.package_dir, spec.distro_image, *spec.extra_reads]
+        reads = [HOST_SCRIPT, spec.package_dir, spec.distro_image]
         writes = []
         if spec.workspace:
             reads.append(spec.workspace)
@@ -137,10 +150,14 @@ def node_argv(node: str, spec: GuestSpec, *, permissions: bool, major: int | Non
                 writes.append(spec.workspace)
         if spec.tools_dir:
             reads.append(spec.tools_dir)
+        for path in (*reads, spec.data_disk):
+            if "*" in path:  # a wildcard to Node: it would grant everything that shares the prefix
+                raise ValueError(f"unkernel cannot confine its host to a path containing '*': {path}")
         if spec.data_disk:
-            disk_dir = os.path.dirname(spec.data_disk)
-            reads += [disk_dir, NOFSYNC_PRELOAD]
-            writes.append(disk_dir)
+            # This disk and the SDK's temporary name for it (`<disk>.tmp-<pid>`), not the directory:
+            # other sessions' disks live there too.
+            reads += [f"{spec.data_disk}*", NOFSYNC_PRELOAD]
+            writes.append(f"{spec.data_disk}*")
             argv.append(f"--import={NOFSYNC_PRELOAD}")
         argv += ["--permission", "--allow-worker"]
         argv += [f"--allow-fs-read={os.path.realpath(p)}" for p in dict.fromkeys(reads)]
@@ -154,14 +171,23 @@ def node_argv(node: str, spec: GuestSpec, *, permissions: bool, major: int | Non
 class UnkernelBackend(ScriptBackend):
     """Runs Hermes's bash scripts in one resident guest, rebooting it if it dies."""
 
-    def __init__(self, make_host: Callable[[], GuestHost], *, data_disk: str | None = None) -> None:
+    def __init__(self, make_host: Callable[[], GuestHost], *, data_disk: str = "", workspace: str = "") -> None:
         self._make_host = make_host
         self._data_disk = data_disk
+        self._disk_lock: int | None = None
+        self._workspace = workspace
         self._host: GuestHost | None = None
         self._lock = threading.Lock()
         self._env_ref: Callable[[], object] | None = None
         self._boots = 0
         self._closed = False
+
+    def prepare(self, command: str, cwd: str) -> str:
+        """Start in the guest path of a host working directory. Hermes passes the session's host
+        directory as each command's cwd when it does not look like a host path to it (/srv/project,
+        a macOS temporary directory); the guest cannot ``cd`` there and would start in ``/``."""
+        path = guest_path(cwd, self._workspace)
+        return f"cd -- {shlex.quote(path)} || exit 1\n{command}" if path else command
 
     def attach(self, env: object) -> None:
         """Remember the environment ``open()`` returned, to tell it when the guest was replaced."""
@@ -179,9 +205,12 @@ class UnkernelBackend(ScriptBackend):
                 host.close(force=True)
                 self._host = None
                 self._sync_disk()
+            self._lock_disk()
             host = self._make_host()
             host.start()
             self._host = host
+            if self._data_disk:
+                os.chmod(self._data_disk, 0o600)
             self._boots += 1
             logger.info("unkernel: guest up in %s ms (boot %s)", host.boot_ms, self._boots)
             if self._boots > 1:
@@ -228,6 +257,21 @@ class UnkernelBackend(ScriptBackend):
         if host is not None:
             host.close()
         self._sync_disk()
+        if self._disk_lock is not None:
+            os.close(self._disk_lock)
+            self._disk_lock = None
+
+    def _lock_disk(self) -> None:
+        """Hold the data disk for this guest: two kernels writing one ext4 image would corrupt it."""
+        if not self._data_disk or self._disk_lock is not None:
+            return
+        fd = os.open(f"{self._data_disk}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise GuestError(f"the data disk {self._data_disk} is in use by another session") from exc
+        self._disk_lock = fd
 
     def _sync_disk(self) -> None:
         """fsync the data disk image once its guest is down: confined, Node cannot (nofsync.mjs)."""
