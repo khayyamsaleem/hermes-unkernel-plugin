@@ -196,3 +196,57 @@ def test_results_carry_returncode_for_hermes_core(env):
     bad = env.execute("echo FAKE:code=3")
     assert ok["returncode"] == ok["exit_code"] == 0
     assert bad["returncode"] == bad["exit_code"] == 3
+
+
+def _record(monkeypatch, env):
+    sent = []
+    real_run = env._run
+
+    def recording_run(command, *args, **kwargs):
+        sent.append((command, kwargs.get("stdin_path")))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(env, "_run", recording_run)
+    return sent
+
+
+def test_stdin_data_is_staged_in_short_chunks_and_becomes_stdin(env, monkeypatch):
+    """Hermes ships files as `base64 -d > path` with the payload in stdin_data (execute_code's
+    script and every RPC reply). A tty console cannot pipe it, so it is staged in a guest file."""
+    env.ensure_started()
+    sent = _record(monkeypatch, env)
+    payload = "x" * (env_module.STDIN_CHUNK * 2)          # base64 makes it 4/3 longer: 3 chunks
+    result = env.execute("echo FAKE:out=done", stdin_data=payload)
+    assert result["returncode"] == 0 and "done" in result["output"]
+    chunks = [c for c, _ in sent if c.startswith("printf %s")]
+    assert len(chunks) == 3, sent
+    assert all(len(c) < 4096 for c, _ in sent), "every console line stays short"
+    final_command, stdin_path = sent[-1]
+    assert final_command == "echo FAKE:out=done"
+    assert stdin_path and stdin_path.startswith("/tmp/.unk_stdin_")
+    assert any(c.startswith("umask 077; base64 -d") for c, _ in sent), "staged owner-only"
+
+
+def test_commands_run_through_eval_of_one_quoted_word(env, monkeypatch):
+    """Pasted raw into `(...)`, a command starting with `(` became `((` (bash arithmetic)."""
+    env.ensure_started()
+    lines = []
+    real_write = env._proc.stdin.write
+    monkeypatch.setattr(env._proc.stdin, "write", lambda data: (lines.append(data), real_write(data))[1],
+                        raising=False)
+    env.execute("(echo FAKE:out=sub) # a trailing comment")
+    sent = b"".join(lines).decode()
+    assert "(eval '(echo FAKE:out=sub) # a trailing comment')" in sent, sent
+
+
+def test_a_command_too_long_for_one_console_line_is_staged_and_sourced(env, monkeypatch):
+    env.ensure_started()
+    lines = []
+    real_write = env._proc.stdin.write
+    monkeypatch.setattr(env._proc.stdin, "write", lambda data: (lines.append(data), real_write(data))[1],
+                        raising=False)
+    long_command = "echo FAKE:out=long; : " + "a" * (env_module.MAX_CONSOLE_LINE * 2)
+    result = env.execute(long_command)
+    assert result["returncode"] == 0, result
+    assert all(len(line) <= env_module.MAX_CONSOLE_LINE for line in lines), "no line over the limit"
+    assert ". /tmp/.unk_stdin_" in lines[-1].decode(), "the last line sources the staged command"

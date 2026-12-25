@@ -19,6 +19,7 @@ Three things about driving unkernel's console are not obvious and are handled he
 from __future__ import annotations
 
 import atexit
+import base64
 from collections.abc import Mapping
 import logging
 import os
@@ -47,6 +48,11 @@ MAX_BUFFER = 8 * 1024 * 1024
 #: finished command looks like a timeout.
 TAIL_WINDOW = 64 * 1024
 TRUNCATION_NOTE = "\n[output truncated at 8 MiB]"
+#: The longest line the guest console takes: measured, lines of 2046 bytes (newline included) go
+#: through and 2049 hang the console waiting for the rest. This leaves margin.
+MAX_CONSOLE_LINE = 2000
+#: Base64 characters per console line when staging data into the guest (see ``_stage_stdin``).
+STDIN_CHUNK = 1500
 
 #: Kernel log lines (`[  0.123456] …`) and the launcher's own `[host] …` chatter are not output.
 
@@ -298,24 +304,78 @@ class UnkernelEnvironment:
 
     # ---- the contract ----------------------------------------------------
 
-    def execute(self, command: str, cwd: str = "", timeout: int | None = None, **kwargs) -> dict:
-        """Run *command* in the resident guest and return ``{"output", "returncode", "exit_code"}``."""
+    def execute(self, command: str, cwd: str = "", timeout: int | None = None, *,
+                stdin_data: str | bytes | None = None, **kwargs) -> dict:
+        """Run *command* in the resident guest and return ``{"output", "returncode", "exit_code"}``.
+
+        ``stdin_data`` becomes the command's stdin. Hermes ships every file this way
+        (``base64 -d > path``), execute_code's scripts and RPC replies included.
+        """
         try:
             self.ensure_started()
         except Exception as exc:
             return _result(f"unkernel: {exc}", 125)
-        return self._run(command, cwd=cwd, timeout=timeout)
+        stdin_path = None
+        if stdin_data is not None:
+            stdin_path, failure = self._stage_stdin(stdin_data, timeout)
+            if failure is not None:
+                return failure
+        return self._run(command, cwd=cwd, timeout=timeout, stdin_path=stdin_path)
 
-    def _run(self, command: str, cwd: str = "", timeout: int | None = None) -> dict:
+    def _stage_stdin(self, data: str | bytes, timeout: int | None) -> tuple[str | None, dict | None]:
+        """Copy *data* to an owner-only guest temp file in short base64 chunks; ``(path, None)``.
+
+        The console is a tty, so a payload cannot be piped in. Each chunk is its own command, so a
+        large payload is many ordinary lines rather than one line the tty might cut.
+        """
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        encoded = base64.b64encode(raw).decode("ascii")   # [A-Za-z0-9+/=] only: safe in '...'
+        stem = f"/tmp/.unk_stdin_{uuid.uuid4().hex[:10]}"
+        b64, path = f"{stem}.b64", stem
+        steps = [f"umask 077; : > {b64}"]
+        steps += [f"printf %s '{encoded[i:i + STDIN_CHUNK]}' >> {b64}"
+                  for i in range(0, len(encoded), STDIN_CHUNK)]
+        steps.append(f"umask 077; base64 -d {b64} > {path}; __d=$?; rm -f {b64}; exit $__d")
+        for step in steps:
+            # cwd="" keeps the tracked cwd where it is; every path here is absolute.
+            result = self._run(step, timeout=timeout)
+            if result["returncode"] != 0:
+                self._run(f"rm -f {b64} {path}", timeout=10)
+                result["output"] = f"unkernel: staging stdin failed: {result['output']}".rstrip()
+                return None, result
+        return path, None
+
+    def _run(self, command: str, cwd: str = "", timeout: int | None = None,
+             stdin_path: str | None = None) -> dict:
         """Send one command to a guest that is already up (``execute`` after ``ensure_started``)."""
         nonce = uuid.uuid4().hex[:10]
         begin, end = f"__UNKB{nonce}__", f"__UNKE{nonce}__"
         where = self._guest_path(cwd) if cwd else self.cwd
         # Markers are assembled from two quoted pieces so the tty echo of this line cannot contain
-        # the strings the reader waits for; the command's own stdin comes from /dev/null so an
-        # interactive program cannot eat the next command line.
-        script = (f'echo "__UNK""B{nonce}__"; cd {shlex.quote(where)} 2>/dev/null; '
-                  f'({command}) < /dev/null 2>&1; __rc=$?; echo "__UNK""E{nonce}__ $__rc"')
+        # the strings the reader waits for. The command's stdin is /dev/null (or its staged
+        # stdin_data) so an interactive program cannot eat the next command line. It runs through
+        # `eval` of one quoted word: pasted raw inside `(...)`, a command starting with `(` became
+        # `((`, an arithmetic expression ("division by 0"), and a trailing `#` comment ate the `)`.
+        stdin = shlex.quote(stdin_path) if stdin_path else "/dev/null"
+        removals = [stdin] if stdin_path else []
+
+        def wrap(body: str) -> str:
+            cleanup = f"rm -f {' '.join(removals)}; " if removals else ""
+            return (f'echo "__UNK""B{nonce}__"; cd {shlex.quote(where)} 2>/dev/null; '
+                    f'({body}) < {stdin} 2>&1; __rc=$?; {cleanup}'
+                    f'echo "__UNK""E{nonce}__ $__rc"')
+
+        script = wrap(f"eval {shlex.quote(command)}")
+        if len(script.encode("utf-8")) + 1 > MAX_CONSOLE_LINE:
+            # Too long for one console line, which would hang waiting for its end: stage the command
+            # text like stdin_data and source it in the same subshell.
+            staged, failure = self._stage_stdin(command, timeout)
+            if failure is not None:
+                if stdin_path:
+                    self._run(f"rm -f {stdin}", timeout=10)
+                return failure
+            removals.append(shlex.quote(staged))
+            script = wrap(f". {shlex.quote(staged)}")
         self._take()  # drop anything left from the previous command
         try:
             self._proc.stdin.write((script + "\n").encode())

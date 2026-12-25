@@ -68,3 +68,31 @@ def test_factory_builds_our_environment_and_commands_reach_the_guest(tmp_path):
         assert "host file" in output                # and the mount is readable
     finally:
         env.cleanup()
+
+
+def test_stdin_data_and_awkward_commands_reach_a_real_guest():
+    """What execute_code relies on: stdin_data delivered as stdin, and commands starting with `(` or
+    ending in a comment parsed as written."""
+    from unkernel_backend.unkernel_env import STDIN_CHUNK
+    _, provider = _register()
+    env = provider.create_environment(cwd="/home/user", timeout=120, task_id="integration-stdin")
+    try:
+        payload = "".join(f"line {i}\n" for i in range(STDIN_CHUNK // 4))   # several chunks
+        result = env.execute("wc -l; tail -1", stdin_data=payload)
+        assert result["returncode"] == 0, result
+        assert result["output"].split()[0] == str(STDIN_CHUNK // 4), result["output"]
+        assert result["output"].rstrip().endswith(f"line {STDIN_CHUNK // 4 - 1}"), result["output"]
+
+        shipped = env.execute("umask 077 && base64 -d > /tmp/shipped", stdin_data="aGVsbG8=")
+        assert shipped["returncode"] == 0, shipped
+        assert env.execute("cat /tmp/shipped; echo; stat -c %a /tmp/shipped")["output"].split() == ["hello", "600"]
+        assert env.execute("ls /tmp/.unk_stdin_* 2>/dev/null | wc -l")["output"].strip() == "0", \
+            "staged files are removed"
+
+        long = env.execute("printf %s " + "a" * 5000 + " | wc -c")   # far past one console line
+        assert long["returncode"] == 0 and long["output"].strip() == "5000", long
+
+        assert env.execute("(echo sub; exit 3)")["returncode"] == 3
+        assert env.execute("echo kept # trailing comment")["output"].strip() == "kept"
+    finally:
+        env.cleanup()

@@ -47,7 +47,8 @@ def respond(line: str) -> bool:
     if opts.get("sleep"):
         time.sleep(float(opts["sleep"]))
     code = int(opts.get("code") or 0)
-    if "< /dev/null" not in line:         # the driver must give commands /dev/null for stdin
+    # The driver must give commands /dev/null for stdin, or the file it staged their stdin_data in.
+    if "< /dev/null" not in line and "< /tmp/.unk_stdin_" not in line:
         out, code = "NO_DEVNULL", 99
     elif opts.get("raw"):
         out = binascii.unhexlify(opts["raw"]).decode("utf-8", "replace")
