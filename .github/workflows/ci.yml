@@ -13,18 +13,18 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"  # Hermes declares its dependencies only for 3.14+
 
       - name: Install pytest
         run: python -m pip install --upgrade pip pytest
 
-      # The unit tests import `agent.terminal_env_provider` — the public plugin seam — so CI checks
-      # out Hermes at the pinned commit range instead of stubbing it. No Hermes dependencies are
-      # needed: the provider ABC, its base class and the config fallback are stdlib-only.
-      - name: Checkout Hermes (public plugin API)
-        run: git clone --depth 1 https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+      # The unit tests run Hermes's real shell machinery on a fake guest, so they need Hermes itself.
+      - name: Install Hermes
+        run: |
+          git clone --depth 1 https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+          python -m pip install -e "$RUNNER_TEMP/hermes-agent"
 
-      - name: Unit tests (hermetic, fake guest console)
+      - name: Unit tests (fake guest)
         env:
           HERMES_AGENT_REPO: ${{ runner.temp }}/hermes-agent
         run: python -m pytest -q
