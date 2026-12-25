@@ -12,16 +12,15 @@ import logging
 from pathlib import Path
 
 from .provider import BACKEND_NAME, DEFAULT_VERSION, UnkernelProvider
-from .unkernel_env import DEFAULT_GUEST_HOME, GUEST_WORKSPACE, UnkernelEnvironment
+from .backend import GUEST_WORKSPACE, UnkernelBackend
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "BACKEND_NAME",
-    "DEFAULT_GUEST_HOME",
     "DEFAULT_VERSION",
     "GUEST_WORKSPACE",
-    "UnkernelEnvironment",
+    "UnkernelBackend",
     "UnkernelProvider",
     "register",
 ]
@@ -29,10 +28,8 @@ __all__ = [
 
 def register(ctx) -> None:
     """Register the terminal backend and the skills this plugin bundles."""
-    get_config = getattr(ctx, "get_config", None)
-    set_config = getattr(ctx, "set_config", None)
-    provider = UnkernelProvider(get_config=get_config, set_config=set_config)
-    ctx.register_terminal_environment_provider(provider)
+    ctx.register_terminal_environment_provider(UnkernelProvider(
+        get_config=getattr(ctx, "get_config", None), session_cwd=getattr(ctx, "session_cwd", None)))
     logger.info("unkernel: terminal backend registered (terminal.backend: unkernel)")
 
     skills_dir = Path(__file__).parent.parent / "skills"

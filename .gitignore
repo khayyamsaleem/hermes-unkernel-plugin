@@ -3,6 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 .ruff_cache/
-bench/results-plugin.json
-bench/findings.json
-bench/capabilities-*.json
+tests/bench/results-plugin.json
+tests/bench/findings.json
+tests/bench/capabilities-*.json
