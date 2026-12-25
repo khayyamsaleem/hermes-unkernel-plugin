@@ -1,45 +1,66 @@
-"""The ``unkernel`` terminal backend provider: classification, health checks, env creation."""
+"""The ``unkernel`` terminal backend provider: classification, health checks, environment creation."""
 
 from __future__ import annotations
 
 import logging
 import os
-import shutil
-import subprocess
+import posixpath
+import re
 from typing import Any, Callable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
-from .unkernel_env import DEFAULT_GUEST_HOME, UnkernelEnvironment, child_env
+from . import assets
+from .backend import (GUEST_HOME, GUEST_SCRATCH, GUEST_WORKSPACE, MIN_NODE, NET_PERMISSION_NODE,
+                      GuestSpec, UnkernelBackend, find_node, node_argv, node_major)
+from .host import GuestError, GuestHost
 
 logger = logging.getLogger(__name__)
 
 BACKEND_NAME = "unkernel"
 INSTALL_URL = "https://unkernel.dev"
-#: unkernel publishes date-stamped prereleases (npm `latest` = 0.2.0-261127-3b71fa5), so a pinned
-#: version is a dated string. Bump it deliberately; `version: ""` uses whatever is on PATH instead.
-DEFAULT_VERSION = "0.2.0-261127-3b71fa5"
+#: unkernel publishes date-stamped prereleases. Its package integrity and guest image hashes are
+#: recorded in assets.PINS; bump both together, deliberately.
+DEFAULT_VERSION = next(iter(assets.PINS))
+DEFAULT_GUEST_HOME = GUEST_HOME
 
 #: Settings a user may set (plugin-scoped via `hermes plugins config unkernel`, `terminal.unkernel_*`
 #: in config.yaml, or `UNKERNEL_*` in the environment). Declared in plugin.yaml's config_schema.
 _SETTINGS = {
-    "distro": "alpine",
+    "distro": "debian",
     "version": DEFAULT_VERSION,
     "mem_mb": 1024,
-    "cpus": 2,
+    "cpus": 1,
     "network": False,
     "mount_workspace": True,
     "workspace_writable": False,
     "persistent_disk": False,
     "sandbox_dir": "",
     "tools_dir": "",
+    "assets_dir": "",
+    "cache_dir": "",
+    "allow_unpinned": False,
+    "node_permissions": True,
 }
 
 #: unkernel's kernel is wasm32: its memory is one WebAssembly.Memory, at most 4 GiB. Asking for more
 #: fails the boot ("more than 4 GiB needs the wasm64 (memory64) kernel"), so requests are capped here.
 MAX_MEM_MB = 4096
+MAX_CPUS = 8
 
 _CONTAINER_KEYS = ("container_memory", "container_cpu", "container_persistent")
+#: Guest paths a configured cwd may name without existing on this host.
+_GUEST_ROOTS = (GUEST_HOME, GUEST_WORKSPACE, "/tmp", "/opt/tools", "/data")
+
+
+def _connection_error(reason: str, hint: str = "") -> Exception:
+    """Hermes's EnvironmentConnectionError: the agent gets the reason and the hint as a degraded
+    result and the next command tries to create the environment again."""
+    try:
+        from hermes_sdk.terminal import EnvironmentConnectionError  # public since Hermes 1.1.0
+        return EnvironmentConnectionError(reason, retry_hint=hint)
+    except Exception:
+        return RuntimeError(f"{reason} {hint}".strip())
 
 
 def hermes_container_defaults() -> dict[str, Any]:
@@ -56,29 +77,28 @@ def hermes_container_defaults() -> dict[str, Any]:
         return {}
 
 
-def default_sandbox_dir() -> str:
-    """Resolve the default persistent-disk directory per call from the active Hermes profile."""
+def _hermes_home() -> str:
     try:
         import hermes_constants
-        return str(hermes_constants.get_hermes_home() / "sandboxes" / "unkernel")
+        return str(hermes_constants.get_hermes_home())
     except Exception:
-        hermes_home = os.environ.get("HERMES_HOME", "").strip()
-        if hermes_home:
-            return os.path.join(os.path.expanduser(hermes_home), "sandboxes", "unkernel")
-        return os.path.expanduser("~/.hermes/sandboxes/unkernel")
+        home = os.environ.get("HERMES_HOME", "").strip()
+        return os.path.expanduser(home) if home else os.path.expanduser("~/.hermes")
 
 
-def unkernel_command(version: str) -> Optional[list[str]]:
-    """The argv that starts unkernel: a pinned ``npx`` invocation, or a local install.
+def default_sandbox_dir() -> str:
+    """Resolve the default persistent-disk directory per call from the active Hermes profile."""
+    return os.path.join(_hermes_home(), "sandboxes", "unkernel")
 
-    A pinned version keeps an install reproducible; an empty ``version`` means "whatever
-    ``unkernel`` is on PATH", which is faster (no npm resolution) and works offline.
-    """
-    if not version:
-        exe = shutil.which("unkernel")
-        return [exe] if exe else None
-    npx = shutil.which("npx")
-    return [npx, "-y", f"unkernel@{version}"] if npx else None
+
+def default_cache_dir() -> str:
+    """Where the verified package and guest images are kept once downloaded."""
+    return os.path.join(_hermes_home(), "cache", "unkernel")
+
+
+def _safe_disk_id(task_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id or "default")).strip(".")
+    return cleaned or "default"
 
 
 class UnkernelProvider(TerminalEnvironmentProvider):
@@ -87,7 +107,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
     name = BACKEND_NAME
     display_name = "unkernel"
     # Commands run in the guest, not on this host, and it has its own filesystem rooted away from
-    # ours — so container-style path/cwd handling and host-hint suppression are both correct.
+    # ours: container-style path/cwd handling and host-hint suppression are both correct.
     is_remote = True
     is_container = True
     supports_streams = False
@@ -111,19 +131,23 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                 value = None
             if value is not None:
                 return value
-        try:
-            from hermes_cli.config import load_config_readonly
-            terminal = load_config_readonly().get("terminal")
-            if isinstance(terminal, dict):
-                value = terminal.get(f"unkernel_{key}")
-                if value is not None:
-                    return value
-        except Exception:
-            pass
+        terminal = self._terminal_config()
+        value = terminal.get(f"unkernel_{key}")
+        if value is not None:
+            return value
         env = os.getenv(f"UNKERNEL_{key.upper()}")
         if env is not None:
             return env
         return _SETTINGS.get(key, default)
+
+    @staticmethod
+    def _terminal_config() -> dict:
+        try:
+            from hermes_cli.config import load_config_readonly
+            terminal = load_config_readonly().get("terminal")
+            return terminal if isinstance(terminal, dict) else {}
+        except Exception:
+            return {}
 
     def _bool(self, key: str) -> bool:
         value = self._cfg(key, _SETTINGS.get(key))
@@ -137,6 +161,20 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         except (TypeError, ValueError):
             return int(_SETTINGS[key])
 
+    def _str(self, key: str) -> str:
+        return str(self._cfg(key, _SETTINGS.get(key)) or "").strip()
+
+    def _version(self) -> str:
+        return self._str("version") or DEFAULT_VERSION
+
+    def _cache_dir(self) -> str:
+        configured = self._str("cache_dir")
+        return os.path.expanduser(configured) if configured else default_cache_dir()
+
+    def _assets_dir(self) -> str:
+        configured = self._str("assets_dir")
+        return os.path.expanduser(configured) if configured else ""
+
     # ---- presentation ----------------------------------------------------
 
     @property
@@ -145,7 +183,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def env_description(self) -> str:
-        # Reaches the system prompt, so the model knows it has an arm64 Linux box, not this Mac —
+        # Reaches the system prompt, so the model knows it has an arm64 Linux box, not this host,
         # and what to do instead of fighting the guest when the work does not fit it.
         return ("an unkernel guest: Linux (aarch64) inside a WebAssembly kernel, no host filesystem "
                 "access, x86_64 binaries will not run. If a task needs x86_64, systemd, a CPU-heavy "
@@ -154,7 +192,7 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def default_cwd(self) -> str:
-        return DEFAULT_GUEST_HOME
+        return GUEST_HOME
 
     @property
     def skip_container_guards(self) -> bool:
@@ -170,7 +208,6 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     @property
     def strip_env_keys(self) -> frozenset:
-        # Never let a model-authored command inside the guest read these off a spawned subprocess.
         return frozenset({"NPM_TOKEN", "NODE_AUTH_TOKEN"})
 
     @property
@@ -179,41 +216,48 @@ class UnkernelProvider(TerminalEnvironmentProvider):
 
     # ---- health ----------------------------------------------------------
 
+    def _node_status(self) -> tuple[Optional[str], Optional[int]]:
+        node = find_node()
+        return node, (node_major(node) if node else None)
+
     def is_available(self) -> bool:
-        """Cheap and offline: is there a runtime to start unkernel with? No network calls."""
-        return unkernel_command(str(self._cfg("version") or "")) is not None
+        """Cheap and offline: is there a ``node`` on PATH? (Its version is checked on creation.)"""
+        return find_node() is not None
 
     def check_requirements(self, config: dict[str, Any]) -> bool:
-        argv = unkernel_command(str(self._cfg("version") or ""))
-        if argv is None:
-            logger.error("unkernel backend selected but neither `npx` nor an `unkernel` binary is on "
-                         "PATH. Install Node 22+ (or `npm i -g unkernel`): %s", INSTALL_URL)
+        node, major = self._node_status()
+        if node is None:
+            logger.error("unkernel backend selected but `node` is not on PATH. Install Node %s+: %s",
+                         MIN_NODE, INSTALL_URL)
             return False
-        if os.path.basename(argv[0]) == "npx":
-            try:
-                probe = subprocess.run([argv[0], "--version"], capture_output=True, text=True,
-                                       timeout=20, stdin=subprocess.DEVNULL, env=child_env(),
-                                       check=False)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                logger.error("unkernel backend selected but `npx --version` failed (%s)", exc)
-                return False
-            if probe.returncode != 0:
-                logger.error("unkernel backend selected but `npx --version` exited %s",
-                             probe.returncode)
-                return False
+        if major is None or major < MIN_NODE:
+            logger.error("unkernel backend selected but %s is Node %s; unkernel needs Node %s+",
+                         node, major, MIN_NODE)
+            return False
+        try:
+            assets.pins_for(self._version(), allow_unpinned=self._bool("allow_unpinned"))
+        except assets.AssetError as exc:
+            logger.error("unkernel: %s", exc)
+            return False
         return True
 
     def probe(self) -> tuple[str, str]:
-        if not self.is_available():
-            return ("needs_setup", "Neither npx nor an unkernel binary is on PATH.")
+        node, major = self._node_status()
+        if node is None:
+            return ("needs_setup", f"Node {MIN_NODE}+ is not on PATH.")
+        if major is None or major < MIN_NODE:
+            return ("unavailable", f"{node} is Node {major}; unkernel needs {MIN_NODE}+.")
         return ("ready", "")
 
     def setup_instructions(self) -> list[str]:
-        argv = unkernel_command(str(self._cfg("version") or ""))
-        lines = [f"Runtime: {' '.join(argv)}" if argv
-                 else f"Install Node 22+ (for npx) or run `npm i -g unkernel`. {INSTALL_URL}"]
+        node, major = self._node_status()
+        lines = [f"Runtime: {node} (Node {major})" if node and major
+                 else f"Install Node {MIN_NODE}+. {INSTALL_URL}"]
+        lines.append(f"unkernel {self._version()} and the {self._str('distro') or 'debian'} image are "
+                     "downloaded once, checked against hashes recorded in the plugin, and kept in "
+                     f"{self._assets_dir() or self._cache_dir()}.")
         lines.append("Guest network is OFF by default; `hermes plugins config unkernel` (or "
-                     "`terminal.unkernel_network: true`) when commands need apk/apt installs.")
+                     "`terminal.unkernel_network: true`) when commands need apt/apk installs.")
         lines.append("The guest is aarch64-only and has no systemd. For x86_64 payloads, systemd "
                      "services, CPU-heavy builds or container images, use another backend: "
                      "`hermes config set terminal.backend docker` (or modal / daytona / "
@@ -221,54 +265,89 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         return lines
 
     def post_setup(self) -> None:
-        """Fetch the distro image once so the first real command is not the one that waits."""
-        argv = unkernel_command(str(self._cfg("version") or ""))
-        if argv is None:
-            return
-        distro = str(self._cfg("distro") or "alpine")
-        logger.info("unkernel: pre-fetching the %s guest image (about 4 MB, one time)", distro)
+        """Fetch and verify the package and image once, so the first real command does not wait."""
         try:
-            subprocess.run([*argv, "--distro", distro, "--timeout", "180",
-                            "--input", "{2}echo ready\\n{1}poweroff\\n"],
-                           capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
-                           env=child_env(), check=False)
-        except Exception as exc:  # never fail setup because the mirror is slow
-            logger.warning("unkernel: image pre-fetch skipped (%s)", exc)
+            self._resolve_assets(self._str("distro") or "debian")
+        except Exception as exc:  # never fail setup because a mirror is slow
+            logger.warning("unkernel: pre-fetch skipped (%s)", exc)
 
     def doctor_checks(self) -> list[tuple[bool, str, str]]:
         rows: list[tuple[bool, str, str]] = []
-        argv = unkernel_command(str(self._cfg("version") or ""))
-        rows.append((bool(argv), "unkernel runtime",
-                     " ".join(argv) if argv else f"not found — install Node 22+ ({INSTALL_URL})"))
-        cache = os.path.expanduser(os.getenv("UNKERNEL_CACHE_DIR", "~/.cache/unkernel"))
-        images = [f for f in os.listdir(cache) for f in [os.path.join(cache, f)] if os.path.isdir(f)]
-        cached = [f for d in images for f in os.listdir(d)] if images else []
-        rows.append((bool(cached), "unkernel guest image",
-                     f"{len(cached)} image(s) in {cache}" if cached
-                     else f"not downloaded yet — `hermes plugins config unkernel` then run any command"))
+        node, major = self._node_status()
+        node_ok = bool(node) and major is not None and major >= MIN_NODE
+        rows.append((node_ok, "unkernel runtime",
+                     f"{node} (Node {major})" if node else f"node not found: install Node {MIN_NODE}+"))
+        version, distro = self._version(), self._str("distro") or "debian"
+        pinned = version in assets.PINS
+        rows.append((pinned or self._bool("allow_unpinned"), "unkernel version",
+                     f"{version} ({'hashes recorded in the plugin' if pinned else 'UNPINNED'})"))
+        found = []
+        for what, fetch in (("package", lambda **kw: assets.package_dir(version, **kw)),
+                            (f"{distro} image", lambda **kw: assets.distro_image(version, distro, **kw))):
+            try:
+                found.append(f"{what}: {fetch(cache_dir=self._cache_dir(), assets_dir=self._assets_dir(), allow_unpinned=self._bool('allow_unpinned'), fetch=False)}")
+            except assets.AssetError as exc:
+                found.append(f"{what}: missing ({exc})")
+        rows.append((all("missing" not in f for f in found), "unkernel files (verified)", "; ".join(found)))
+        sandboxed = self._bool("node_permissions")
+        net = self._bool("network")
+        detail = ("Node permission model: reads limited to the package, image and mounts"
+                  + ("" if not sandboxed else
+                     ("; no sockets" if not net and major and major >= NET_PERMISSION_NODE else
+                      "" if net else f"; sockets not covered before Node {NET_PERMISSION_NODE}")))
+        rows.append((sandboxed, "unkernel host confinement", detail if sandboxed else "off (node_permissions: false)"))
         rows.append((True, "unkernel isolation",
-                     "network off, workspace read-only" if not self._bool("network") and not self._bool("workspace_writable")
-                     else "network=%s, workspace_writable=%s" % (self._bool("network"), self._bool("workspace_writable"))))
+                     "network off, workspace read-only" if not net and not self._bool("workspace_writable")
+                     else f"network={net}, workspace_writable={self._bool('workspace_writable')}"))
         return rows
 
     # ---- creation --------------------------------------------------------
 
+    def _resolve_assets(self, distro: str) -> tuple[str, str]:
+        """``(package_dir, image)``: verified copies, downloaded into the cache when missing."""
+        version, unpinned = self._version(), self._bool("allow_unpinned")
+        kwargs = dict(cache_dir=self._cache_dir(), assets_dir=self._assets_dir(), allow_unpinned=unpinned)
+        package = assets.package_dir(version, **kwargs)
+        if os.path.isabs(distro):
+            return package, distro
+        return package, assets.distro_image(version, distro, **kwargs)
+
+    def _distro(self, image: Optional[str]) -> str:
+        """The configured distro, or a batch run's per-task image: a known distro name or an
+        absolute path to a local image file. URLs and anything else are refused."""
+        choice = (image or "").strip() or (self._str("distro") or "debian")
+        if os.path.isabs(choice):
+            if not os.path.isfile(choice):
+                raise ValueError(f"unkernel image {choice!r} is not a file")
+            return choice
+        known = assets.pins_for(self._version(), allow_unpinned=self._bool("allow_unpinned"))["distros"]
+        if choice not in known:
+            raise ValueError(f"unkernel distro {choice!r} is not one of {', '.join(known)} "
+                             "(or an absolute path to an image file)")
+        return choice
+
+    def _guest_cwd(self, cwd: str, workspace: str) -> str:
+        """The guest directory the session starts in."""
+        if not cwd or cwd == "~":
+            return GUEST_WORKSPACE if workspace else GUEST_HOME
+        if workspace and (cwd == workspace or cwd.startswith(workspace.rstrip("/") + "/")):
+            rest = cwd[len(workspace):].lstrip("/")
+            return posixpath.join(GUEST_WORKSPACE, rest) if rest else GUEST_WORKSPACE
+        if not posixpath.isabs(cwd):
+            return posixpath.join(GUEST_HOME, cwd)
+        if cwd.startswith(_GUEST_ROOTS):
+            return posixpath.normpath(cwd)
+        # A host directory that is not mounted means nothing in the guest.
+        return GUEST_HOME if os.path.exists(cwd) else posixpath.normpath(cwd)
+
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default",
                            image: Optional[str] = None, container_config: Optional[dict[str, Any]] = None,
-                           **kwargs: Any) -> UnkernelEnvironment:
-        argv = unkernel_command(str(self._cfg("version") or ""))
-        if argv is None:
-            if not str(self._cfg("version") or "").strip():
-                raise RuntimeError(
-                    "unkernel_version is empty, which means \"use the `unkernel` binary on PATH\", "
-                    "and there is none. Either install it (`npm i -g unkernel`) or set a pinned "
-                    "version so the backend can run it through npx: "
-                    "`hermes plugins config unkernel` → version, or "
-                    "`hermes config set terminal.unkernel_version 0.2.0-261127-3b71fa5`.")
-            raise RuntimeError(
-                f"unkernel {self._cfg('version')} needs Node 22+ so `npx` exists, and none was found "
-                f"on PATH. Install Node, or `npm i -g unkernel` and set "
-                f"`terminal.unkernel_version` to \"\" to use that copy. {INSTALL_URL}")
+                           **kwargs: Any):
+        node, major = self._node_status()
+        if node is None or major is None or major < MIN_NODE:
+            raise _connection_error(
+                f"unkernel needs Node {MIN_NODE}+ ({'found Node %s at %s' % (major, node) if node else 'no node on PATH'}).",
+                f"Install Node {MIN_NODE}+ ({INSTALL_URL}), or switch terminal.backend.")
         config = container_config or {}
         hermes_defaults = hermes_container_defaults()
 
@@ -289,38 +368,65 @@ class UnkernelProvider(TerminalEnvironmentProvider):
             logger.warning("unkernel: %s MiB requested, capped at %s MiB (the wasm32 kernel's limit)",
                            mem_mb, MAX_MEM_MB)
             mem_mb = MAX_MEM_MB
-        cpus = chosen("container_cpu") or self._int("cpus")
+        cpus = max(1, min(int(chosen("container_cpu") or self._int("cpus")), MAX_CPUS))
         persistent_choice = chosen("container_persistent")
-        persistent = (bool(persistent_choice) if persistent_choice is not None
-                      else self._bool("persistent_disk"))
-        if image:  # a batch run handing this task its own guest image
-            distro = image
-        else:
-            distro = str(self._cfg("distro") or "alpine")
-        # Core passes the session's working directory as `cwd`; that is the directory the model
-        # means by "here", so mount *it* (read-only) rather than the plugin process's own cwd.
-        # `host_cwd` is not forwarded to plugin backends, so `cwd` is the only signal available.
-        # os.fspath first: core can hand us a path-like (pathlib.Path, TemporaryDirectory), whose
-        # f-string is its repr — that silently produced an unmountable `--mount` argument.
+        persistent_disk = (bool(persistent_choice) if persistent_choice is not None
+                           else self._bool("persistent_disk"))
+
+        distro = self._distro(image)
+        try:
+            package_dir, distro_image = self._resolve_assets(distro)
+        except assets.AssetError as exc:
+            raise _connection_error(
+                f"unkernel cannot get its runtime files: {exc}",
+                "Check the network (the first use downloads them), or prepare assets_dir with "
+                "`python3 -I unkernel_backend/assets.py fetch --dest DIR`.") from exc
+
+        # The session's working directory is what the model means by "here": mount *it* (read-only
+        # by default), and only when it is a real host directory. The filesystem root never is.
         cwd = os.fspath(cwd) if cwd else ""
-        mount_source = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
-        configured_sandbox_dir = str(self._cfg("sandbox_dir") or "").strip()
-        sandbox_dir = (os.path.expanduser(configured_sandbox_dir) if configured_sandbox_dir
-                       else default_sandbox_dir())
-        # A configured tools_dir that is missing is an error, not "boot without tools": a caller
-        # that relies on it (execute_code needs python3 from it) must not silently get less.
-        tools_dir = str(self._cfg("tools_dir") or "").strip()
+        workspace = ""
+        if self._bool("mount_workspace") and cwd and os.path.isdir(cwd):
+            if os.path.realpath(cwd) == "/":
+                logger.warning("unkernel: not mounting / as the workspace")
+            else:
+                workspace = cwd
+
+        tools_dir = self._str("tools_dir")
         if tools_dir:
+            # A configured tools_dir that is missing is an error, not "boot without tools": a caller
+            # that relies on it (execute_code needs python3 from it) must not silently get less.
             tools_dir = os.path.expanduser(tools_dir)
             if not os.path.isdir(tools_dir):
-                raise RuntimeError(
-                    f"unkernel tools_dir {tools_dir!r} does not exist or is not a directory. "
-                    "Build it first, or unset `tools_dir`.")
-        return UnkernelEnvironment(
-            argv=argv, cwd=cwd, timeout=timeout, task_id=task_id,
-            distro=distro, mem_mb=int(mem_mb), cpus=int(cpus), network=self._bool("network"),
-            mount_workspace=self._bool("mount_workspace"),
-            workspace_writable=self._bool("workspace_writable"),
-            persistent_disk=persistent, workspace=mount_source,
-            sandbox_dir=sandbox_dir, tools_dir=tools_dir,
-        )
+                raise RuntimeError(f"unkernel tools_dir {tools_dir!r} does not exist or is not a "
+                                   "directory. Build it first, or unset `tools_dir`.")
+
+        data_disk = ""
+        if persistent_disk:
+            configured = self._str("sandbox_dir")
+            sandbox_dir = os.path.expanduser(configured) if configured else default_sandbox_dir()
+            os.makedirs(sandbox_dir, exist_ok=True)
+            data_disk = os.path.join(sandbox_dir, f"{_safe_disk_id(task_id)}.img")
+
+        spec = GuestSpec(package_dir=package_dir, distro_image=distro_image, mem_mb=mem_mb, cpus=cpus,
+                         network=self._bool("network"), tools_dir=tools_dir, workspace=workspace,
+                         workspace_writable=self._bool("workspace_writable"), data_disk=data_disk)
+        argv = node_argv(node, spec, permissions=self._bool("node_permissions"), major=major)
+        logger.info("unkernel: booting %s (%s MiB, %s CPU%s, network=%s, workspace=%s)",
+                    os.path.basename(distro_image), mem_mb, cpus, "" if cpus == 1 else "s",
+                    spec.network, ("rw " if spec.workspace_writable else "ro ") + workspace if workspace else "none")
+        backend = UnkernelBackend(lambda: GuestHost(argv, spec.config()))
+        try:
+            backend.boot()
+        except GuestError as exc:
+            raise _connection_error(f"the unkernel guest did not start: {exc}",
+                                    "The next command tries again; `hermes doctor` shows the setup.") from exc
+        persist_env = self._terminal_config().get("persistent_shell", True) is not False
+        try:
+            env = backend.open(cwd=self._guest_cwd(cwd, workspace), timeout=timeout, scratch=GUEST_SCRATCH,
+                               persistent=persist_env)
+        except BaseException:
+            backend.close()
+            raise
+        backend.attach(env)
+        return env

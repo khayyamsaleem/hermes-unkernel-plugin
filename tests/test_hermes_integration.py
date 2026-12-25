@@ -1,17 +1,16 @@
-"""Integration: Hermes' real wiring path for a plugin backend, with no LLM in the loop.
+"""Integration: Hermes's real wiring for a plugin backend, against a real unkernel guest.
 
-`agent.terminal_env_registry.register` → `tools.terminal_tool_backends._create_environment` →
-the environment object the terminal tool would be handed → a real unkernel guest.
-
-This is the deterministic version of an end-to-end check: it proves the backend is registered under
-the right name, that the factory builds *our* environment and stamps it, that classification flags
-reach core, and that a command really runs in the guest. Skipped unless `UNKERNEL_RUN_INTEGRATION=1`
-(it boots a guest and needs `npx`/`unkernel`).
+`agent.terminal_env_registry` → `terminal_backends.backends._create_environment` → the environment
+the terminal tool is handed → a guest booted by host.mjs under Node's permission model. No LLM in
+the loop. Skipped unless `UNKERNEL_RUN_INTEGRATION=1` (it needs Node 24+ and the runtime files:
+set `UNKERNEL_ASSETS_DIR` to a directory prepared with `assets.py fetch`, or let the first run
+download them into `UNKERNEL_CACHE_DIR`).
 """
 
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 
@@ -19,80 +18,111 @@ from _helpers import make_provider
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UNKERNEL_RUN_INTEGRATION") != "1",
-    reason="set UNKERNEL_RUN_INTEGRATION=1 to boot a real guest (needs npx or unkernel on PATH)",
+    reason="set UNKERNEL_RUN_INTEGRATION=1 to boot a real guest (needs Node 24+)",
 )
 
+pytest.importorskip("terminal_backends.backends", reason="needs Hermes and its dependencies importable")
 
-def _register():
+
+def _settings(**extra):
+    settings = {"distro": "debian", "mem_mb": 768, "cpus": 1}
+    if os.getenv("UNKERNEL_ASSETS_DIR"):
+        settings["assets_dir"] = os.environ["UNKERNEL_ASSETS_DIR"]
+    if os.getenv("UNKERNEL_CACHE_DIR"):
+        settings["cache_dir"] = os.environ["UNKERNEL_CACHE_DIR"]
+    settings.update(extra)
+    return settings
+
+
+def _register(**extra):
     from agent import terminal_env_registry as registry
-    provider = make_provider()
-    registry.register_provider(provider)   # ProviderRegistry.export binds it under this name
+    provider = make_provider(**_settings(**extra))
+    registry.register_provider(provider)
     return registry, provider
+
+
+@pytest.fixture
+def make_env():
+    made = []
+
+    def make(cwd="/home/user", task_id="integration", **extra):
+        _register(**extra)
+        from terminal_backends.backends import _create_environment
+        env = _create_environment(env_type="unkernel", image="", cwd=str(cwd), timeout=60, task_id=task_id)
+        made.append(env)
+        return env
+
+    yield make
+    for env in made:
+        env.cleanup()
 
 
 def test_registry_exposes_the_backend_with_its_classification():
     registry, _ = _register()
     assert "unkernel" in registry.plugin_backend_names()
-    # Core consults these through the registry, so a wrong flag changes approvals and path handling.
     assert registry.provider_flag("unkernel", "is_container") is True
     assert registry.provider_flag("unkernel", "is_remote") is True
     assert registry.provider_flag("unkernel", "supports_streams") is False
     assert registry.provider_flag("unkernel", "skip_container_guards") is True
 
 
-def test_factory_builds_our_environment_and_commands_reach_the_guest(tmp_path):
-    """cwd=tmp_path is the workspace core would pass; it must appear inside the guest as /work."""
-    registry, _ = _register()
-    # tools.terminal_tool_backends imports the config layer, which needs Hermes' own dependency set
-    # (ruamel.yaml, ...). Run this one with the Hermes environment interpreter:
-    #   tests/verify_backend.py uses the same path and is the canonical check.
-    pytest.importorskip("hermes_yaml",
-                        reason="Hermes' dependency set is not importable in this interpreter; "
-                               "run tests/verify_backend.py with the Hermes environment python")
-    from tools import terminal_tool_backends as backends
-    from unkernel_backend.unkernel_env import GUEST_WORKSPACE
-
+def test_commands_run_in_the_guest_with_the_workspace_mounted_read_only(make_env, tmp_path):
     (tmp_path / "from-host.txt").write_text("host file\n")
-    env = backends._create_environment(env_type="unkernel", image="", cwd=str(tmp_path),
-                                      timeout=120, task_id="integration")
-    try:
-        assert getattr(env, "_hermes_backend_name", "") == "unkernel", "the factory stamps the name"
-        assert env.uses_host_filesystem is False
-        result = env.execute("uname -m; id -un; head -1 /etc/os-release; pwd; cat from-host.txt")
-        assert result["exit_code"] == 0
-        output = result["output"]
-        assert "aarch64" in output, output          # the guest's architecture, not this host's
-        assert "user" in output
-        assert "pwd" not in output.splitlines()[0]  # no echo leakage
-        assert GUEST_WORKSPACE in output            # cwd was mapped onto the read-only mount
-        assert "host file" in output                # and the mount is readable
-    finally:
-        env.cleanup()
+    env = make_env(cwd=tmp_path)
+    assert getattr(env, "_hermes_backend_name", "") == "unkernel"
+    result = env.execute("uname -m; id -un; pwd; cat from-host.txt")
+    assert result["returncode"] == 0, result
+    assert result["output"].split() == ["aarch64", "user", "/work", "host", "file"]
+    write = env.execute("echo x > /work/new.txt")
+    assert write["returncode"] != 0 and not (tmp_path / "new.txt").exists()
 
 
-def test_stdin_data_and_awkward_commands_reach_a_real_guest():
-    """What execute_code relies on: stdin_data delivered as stdin, and commands starting with `(` or
-    ending in a comment parsed as written."""
-    from unkernel_backend.unkernel_env import STDIN_CHUNK
-    _, provider = _register()
-    env = provider.create_environment(cwd="/home/user", timeout=120, task_id="integration-stdin")
-    try:
-        payload = "".join(f"line {i}\n" for i in range(STDIN_CHUNK // 4))   # several chunks
-        result = env.execute("wc -l; tail -1", stdin_data=payload)
-        assert result["returncode"] == 0, result
-        assert result["output"].split()[0] == str(STDIN_CHUNK // 4), result["output"]
-        assert result["output"].rstrip().endswith(f"line {STDIN_CHUNK // 4 - 1}"), result["output"]
+def test_session_state_exit_codes_and_stdin(make_env):
+    env = make_env()
+    assert env.execute("export GREETING=carried; mkdir -p ~/proj && cd ~/proj")["returncode"] == 0
+    assert env.execute("echo $GREETING; pwd")["output"].split() == ["carried", "/home/user/proj"]
+    assert env.execute("(echo sub; exit 3)")["returncode"] == 3
+    assert env.execute("echo kept # trailing comment")["output"].strip() == "kept"
+    payload = "".join(f"line {i}\n" for i in range(50000))
+    result = env.execute("awk 'END { print NR; print }'", stdin_data=payload)
+    assert result["output"].split() == ["50000", "line", "49999"], result
+    shipped = env.execute("umask 077 && base64 -d > /tmp/shipped", stdin_data="aGVsbG8=")
+    assert shipped["returncode"] == 0
+    assert env.execute("cat /tmp/shipped; echo; stat -c %a /tmp/shipped")["output"].split() == ["hello", "600"]
+    assert env.execute("printf %s " + "a" * 20000 + " | wc -c")["output"].strip() == "20000"
 
-        shipped = env.execute("umask 077 && base64 -d > /tmp/shipped", stdin_data="aGVsbG8=")
-        assert shipped["returncode"] == 0, shipped
-        assert env.execute("cat /tmp/shipped; echo; stat -c %a /tmp/shipped")["output"].split() == ["hello", "600"]
-        assert env.execute("ls /tmp/.unk_stdin_* 2>/dev/null | wc -l")["output"].strip() == "0", \
-            "staged files are removed"
 
-        long = env.execute("printf %s " + "a" * 5000 + " | wc -c")   # far past one console line
-        assert long["returncode"] == 0 and long["output"].strip() == "5000", long
+def test_a_timeout_kills_the_command_and_keeps_the_guest(make_env):
+    env = make_env()
+    assert env.execute("echo before > /tmp/state")["returncode"] == 0
+    started = time.time()
+    result = env.execute("sleep 120; echo never", timeout=3)
+    assert result["returncode"] == 124 and time.time() - started < 15, result
+    assert env.execute("cat /tmp/state; pgrep -x sleep || echo no-sleep")["output"].split() == ["before", "no-sleep"]
 
-        assert env.execute("(echo sub; exit 3)")["returncode"] == 3
-        assert env.execute("echo kept # trailing comment")["output"].strip() == "kept"
-    finally:
-        env.cleanup()
+
+def test_background_processes(make_env):
+    from terminal_backends.process_registry import ProcessRegistry
+    env = make_env()
+    registry = ProcessRegistry()
+    session = registry.spawn_via_env(env, "sleep 2; echo bg-done")
+    assert env.execute("echo meanwhile")["output"].strip() == "meanwhile"
+    assert "bg-done" in str(registry.wait(session.id, timeout=30))
+
+
+def test_no_network_and_no_secrets_in_the_guest(make_env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-integration-canary")
+    env = make_env()
+    result = env.execute("timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/80' && echo NET-OPEN || echo blocked; "
+                         "env | grep -c canary; grep -l canary /proc/*/environ 2>/dev/null | wc -l")
+    assert result["output"].split()[-3:] == ["blocked", "0", "0"], result
+
+
+def test_tools_dir_is_on_path_and_read_only(make_env, tmp_path):
+    tools = tmp_path / "tools"
+    (tools / "bin").mkdir(parents=True)
+    (tools / "bin" / "hello-tool").write_text("#!/bin/sh\necho tool-ran\n")
+    (tools / "bin" / "hello-tool").chmod(0o755)
+    env = make_env(tools_dir=str(tools), mount_workspace=False)
+    result = env.execute("hello-tool; touch /opt/tools/x 2>/dev/null && echo WRITABLE || echo read-only")
+    assert result["output"].split() == ["tool-ran", "read-only"], result

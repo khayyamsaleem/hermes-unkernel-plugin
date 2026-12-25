@@ -13,7 +13,7 @@ Checks, in order:
   1. the provider registers in the real `agent.terminal_env_registry` under `unkernel`
   2. the classification flags core consults (is_container / is_remote / supports_streams /
      skip_container_guards) come back correctly
-  3. `tools.terminal_tool_backends._create_environment("unkernel", …)` — the exact factory the
+  3. `terminal_backends.backends._create_environment("unkernel", …)` — the exact factory the
      terminal tool calls — builds our environment, stamps `_hermes_backend_name`, and maps the
      cwd core passes onto `/work`
   4. a command runs in the guest: aarch64, uid 1000 `user`, the host workspace readable read-only
@@ -36,7 +36,7 @@ import _bootstrap  # noqa: E402
 _bootstrap.load()
 
 from unkernel_backend.provider import UnkernelProvider  # noqa: E402
-from unkernel_backend.unkernel_env import GUEST_WORKSPACE  # noqa: E402
+from unkernel_backend.backend import GUEST_WORKSPACE  # noqa: E402
 
 failures: list[str] = []
 
@@ -59,7 +59,7 @@ def main() -> int:
     check("skip_container_guards on for a read-only mount",
           registry.provider_flag("unkernel", "skip_container_guards") is True)
 
-    from tools import terminal_tool_backends as backends   # needs Hermes' dependency set
+    from terminal_backends import backends   # needs Hermes' dependency set
 
     with tempfile.TemporaryDirectory() as workspace:
         with open(os.path.join(workspace, "from-host.txt"), "w") as fh:
@@ -72,7 +72,7 @@ def main() -> int:
             check("host filesystem fast path is off", env.uses_host_filesystem is False)
             result = env.execute("uname -m; id -un; head -1 /etc/os-release; pwd; cat from-host.txt")
             out = result["output"]
-            check("command reaches the guest", result["exit_code"] == 0, f"exit={result['exit_code']}")
+            check("command reaches the guest", result["returncode"] == 0, f"exit={result['returncode']}")
             check("guest architecture is aarch64", "aarch64" in out, out.splitlines()[:1])
             check("guest user is uid-1000 'user'", "user" in out)
             check("cwd mapped onto the read-only mount", GUEST_WORKSPACE in out)

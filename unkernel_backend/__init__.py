@@ -12,7 +12,7 @@ import logging
 from pathlib import Path
 
 from .provider import BACKEND_NAME, DEFAULT_VERSION, UnkernelProvider
-from .unkernel_env import DEFAULT_GUEST_HOME, GUEST_WORKSPACE, UnkernelEnvironment
+from .backend import GUEST_HOME as DEFAULT_GUEST_HOME, GUEST_WORKSPACE, UnkernelBackend
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ __all__ = [
     "DEFAULT_GUEST_HOME",
     "DEFAULT_VERSION",
     "GUEST_WORKSPACE",
-    "UnkernelEnvironment",
+    "UnkernelBackend",
     "UnkernelProvider",
     "register",
 ]

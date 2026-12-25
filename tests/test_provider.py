@@ -1,243 +1,248 @@
-"""Provider-level tests: settings resolution, classification flags, health rows, argv building."""
+"""Provider-level tests: settings, classification, health rows, and what create_environment boots."""
 
 from __future__ import annotations
 
-import shutil
+import os
 
 import pytest
 
-from _helpers import make_env  # noqa: F401
-from unkernel_backend.provider import UnkernelProvider
+from _helpers import make_provider
+from unkernel_backend import backend as backend_module
 from unkernel_backend import provider as provider_module
-from unkernel_backend.unkernel_env import GUEST_TOOLS, GUEST_WORKSPACE, UnkernelEnvironment
+from unkernel_backend.backend import GUEST_TOOLS, GUEST_WORKSPACE, HOST_SCRIPT, GuestSpec, node_argv
+from unkernel_backend.provider import UnkernelProvider
 
 
-def test_identity_and_classification(provider):
+class Recorder:
+    """Stands in for UnkernelBackend: records the host argv and config it would boot."""
+
+    last: "Recorder | None" = None
+
+    def __init__(self, make_host):
+        self.host = make_host()
+        self.opened = None
+        Recorder.last = self
+
+    def boot(self):
+        return self.host
+
+    def open(self, **kwargs):
+        self.opened = kwargs
+        return object()
+
+    def attach(self, env):
+        pass
+
+    def close(self):
+        pass
+
+
+class FakeHost:
+    def __init__(self, argv, config):
+        self.argv, self.config = argv, config
+
+
+@pytest.fixture
+def stubbed(monkeypatch, tmp_path):
+    """Node 26 on PATH, verified assets in tmp_path, and no real boot."""
+    package = tmp_path / "pkg"
+    package.mkdir()
+    image = tmp_path / "debian.erofs"
+    image.write_bytes(b"x")
+    monkeypatch.setattr(provider_module, "find_node", lambda: "/usr/bin/node")
+    monkeypatch.setattr(provider_module, "node_major", lambda node: 26)
+    monkeypatch.setattr(provider_module.assets, "package_dir", lambda version, **kw: str(package))
+    monkeypatch.setattr(provider_module.assets, "distro_image", lambda version, name, **kw: str(image))
+    monkeypatch.setattr(provider_module, "UnkernelBackend", Recorder)
+    monkeypatch.setattr(provider_module, "GuestHost", FakeHost)
+    monkeypatch.setattr(UnkernelProvider, "_terminal_config", staticmethod(lambda: {}))
+    for key in list(os.environ):
+        if key.startswith("UNKERNEL_"):
+            monkeypatch.delenv(key)
+    return {"package": str(package), "image": str(image), "tmp": tmp_path}
+
+
+def created(**settings):
+    provider = make_provider(**settings)
+    return provider, provider.create_environment
+
+
+def test_identity_and_classification():
+    provider = make_provider()
     assert provider.name == "unkernel"
-    assert provider.is_remote is True            # commands do not run on this host
-    assert provider.is_container is True         # own filesystem, container-style path handling
-    assert provider.supports_streams is False    # no exec_prefix: no Bot Desktop inside the guest
+    assert provider.is_remote is True
+    assert provider.is_container is True
+    assert provider.supports_streams is False
     assert provider.session_isolated_when_nonpersistent is True
     assert provider.default_cwd == "/home/user"
-    # The model must be told it is on arm64 Linux, not on this Mac.
-    assert "aarch64" in provider.env_description
-    assert "x86_64" in provider.env_description
+    assert "aarch64" in provider.env_description and "x86_64" in provider.env_description
 
 
 def test_skip_container_guards_follows_mount_rw_and_network():
     """Approvals are skipped only while isolated from host writes and host loopback."""
-    def make(**cfg):
-        return UnkernelProvider(get_config=lambda key, default=None, _c=cfg: _c.get(key, default))
+    def guards(**cfg):
+        return make_provider(**cfg).skip_container_guards
 
-    assert make(mount_workspace=True, workspace_writable=False, network=False).skip_container_guards is True
-    assert make(mount_workspace=True, workspace_writable=True, network=False).skip_container_guards is False
-    assert make(mount_workspace=False, workspace_writable=True, network=False).skip_container_guards is True
-    assert make(mount_workspace=True, workspace_writable=False, network=True).skip_container_guards is False
-    assert make(mount_workspace=False, workspace_writable=False, network=True).skip_container_guards is False
+    assert guards(mount_workspace=True, workspace_writable=False, network=False) is True
+    assert guards(mount_workspace=True, workspace_writable=True, network=False) is False
+    assert guards(mount_workspace=False, workspace_writable=True, network=False) is True
+    assert guards(mount_workspace=True, workspace_writable=False, network=True) is False
 
 
 def test_settings_precedence(monkeypatch):
     """plugin config → terminal.unkernel_* → UNKERNEL_* → default."""
-    monkeypatch.setenv("UNKERNEL_DISTRO", "debian")
-    from_env = UnkernelProvider()
-    assert from_env._cfg("distro") == "debian", "env var layer"
-
-    from_config = UnkernelProvider(get_config=lambda key, default=None: {"distro": "none"}.get(key, default))
-    assert from_config._cfg("distro") == "none", "plugin config beats the env var"
-
-    monkeypatch.delenv("UNKERNEL_DISTRO")
-    assert UnkernelProvider()._cfg("distro") == "alpine", "fallback default"
-
-
-def test_unkernel_command_prefers_path_when_unpinned(monkeypatch):
-    """`version: ""` uses a local install (fast, offline); a pinned version goes through npx."""
-    monkeypatch.setattr(provider_module.shutil, "which",
-                        lambda name: {"unkernel": "/usr/local/bin/unkernel",
-                                      "npx": "/usr/bin/npx"}.get(name))
-    assert provider_module.unkernel_command("") == ["/usr/local/bin/unkernel"]
-    assert provider_module.unkernel_command("0.2.0-261127-3b71fa5") == \
-        ["/usr/bin/npx", "-y", "unkernel@0.2.0-261127-3b71fa5"]
-
-    monkeypatch.setattr(provider_module.shutil, "which", lambda name: None)
-    assert provider_module.unkernel_command("") is None
-    assert provider_module.unkernel_command("1.2.3") is None
+    monkeypatch.setattr(UnkernelProvider, "_terminal_config", staticmethod(lambda: {"unkernel_mem_mb": 700}))
+    monkeypatch.setenv("UNKERNEL_MEM_MB", "600")
+    monkeypatch.setenv("UNKERNEL_CPUS", "3")
+    assert make_provider(mem_mb=800)._int("mem_mb") == 800
+    assert make_provider()._int("mem_mb") == 700
+    assert make_provider()._int("cpus") == 3
+    monkeypatch.delenv("UNKERNEL_CPUS")
+    assert make_provider()._int("cpus") == 1
+    assert make_provider()._str("distro") == "debian"
 
 
-def test_is_available_and_doctor_rows(provider):
-    assert provider.is_available() is True
-    assert provider.probe()[0] in ("ready", "needs_setup")
-    rows = provider.doctor_checks()
-    assert rows and all(len(r) == 3 for r in rows)
-    labels = " ".join(r[1] for r in rows)
-    assert "runtime" in labels and "image" in labels and "isolation" in labels
+def test_boot_config_and_permission_flags(stubbed):
+    _, create = created(tools_dir=str(stubbed["tmp"]), mount_workspace=False)
+    create(cwd="/home/user", timeout=60, task_id="t1")
+    host = Recorder.last.host
+    config = host.config
+    assert config["package_dir"] == os.path.realpath(stubbed["package"])
+    assert config["distro_image"] == os.path.realpath(stubbed["image"])
+    assert config["network"] is False and config["data_disk"] is None
+    assert config["mounts"] == [{"host": os.path.realpath(stubbed["tmp"]), "guest": GUEST_TOOLS, "read_only": True}]
+    assert "command -v bash" in config["setup"] and "~/.local/bin" in config["setup"]
+    argv = host.argv
+    assert argv[0] == "/usr/bin/node" and argv[-1] == HOST_SCRIPT
+    assert "--permission" in argv and "--allow-worker" in argv
+    assert "--allow-net" not in argv
+    assert not any(a.startswith("--allow-fs-write") for a in argv)
+    assert not any(a.startswith("--allow-child-process") or a.startswith("--allow-addons") for a in argv)
+    reads = {a.split("=", 1)[1] for a in argv if a.startswith("--allow-fs-read=")}
+    assert reads == {os.path.realpath(p) for p in (HOST_SCRIPT, stubbed["package"], stubbed["image"], str(stubbed["tmp"]))}
+    assert Recorder.last.opened["cwd"] == "/home/user"
+    assert Recorder.last.opened["scratch"] == "/tmp"
 
 
-def test_setup_instructions_name_the_wall(provider):
-    text = " ".join(provider.setup_instructions())
-    assert "aarch64" in text and "network" in text.lower()
+def test_network_and_writable_workspace_widen_the_allowlist(stubbed):
+    workspace = stubbed["tmp"] / "ws"
+    workspace.mkdir()
+    _, create = created(network=True, workspace_writable=True)
+    create(cwd=str(workspace), timeout=60)
+    argv = Recorder.last.host.argv
+    assert "--allow-net" in argv
+    assert f"--allow-fs-write={os.path.realpath(workspace)}" in argv
+    assert Recorder.last.host.config["mounts"][0] == {"host": os.path.realpath(workspace), "guest": GUEST_WORKSPACE, "read_only": False}
+    assert Recorder.last.opened["cwd"] == GUEST_WORKSPACE
 
 
-def test_create_environment_passes_settings(monkeypatch, provider):
-    monkeypatch.setattr(provider_module, "UnkernelEnvironment",
-                        lambda **kw: UnkernelEnvironment(argv=["/bin/true"], cwd="/home/user",
-                                                        timeout=60, task_id=kw["task_id"], **{
-                                                            k: v for k, v in kw.items()
-                                                            if k in ("distro", "mem_mb", "cpus", "network",
-                                                                     "mount_workspace", "workspace_writable",
-                                                                     "persistent_disk", "workspace", "sandbox_dir")}))
-    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t1",
-                                      container_config={"container_cpu": 4, "container_memory": 2048})
-    assert env._cpus == 4 and env._mem_mb == 2048, "container_config overrides the defaults"
+def test_net_permission_only_where_node_has_it():
+    spec = GuestSpec(package_dir="/p", distro_image="/i", mem_mb=512, cpus=1, network=True)
+    assert "--allow-net" not in node_argv("node", spec, permissions=True, major=24)   # unknown flag there
+    assert "--allow-net" in node_argv("node", spec, permissions=True, major=25)
+    plain = node_argv("node", spec, permissions=False, major=26)
+    assert "--permission" not in plain and plain[-1] == HOST_SCRIPT
 
 
-def test_pathlike_cwd_does_not_leak_its_repr(provider, tmp_path):
-    """Core can pass a path-like cwd (pathlib.Path, TemporaryDirectory); its f-string is a repr.
-
-    A repr in the --mount argument makes unkernel mount nothing, silently, and every command then
-    runs in /home/user with no workspace — which is exactly how this was found.
-    """
-    import pathlib
-    env = provider.create_environment(cwd=tmp_path, timeout=60, task_id="t2")   # tmp_path is a Path
-    assert isinstance(env._workspace, str)
-    assert "TemporaryDirectory" not in " ".join(env._flags())
-    assert "PosixPath" not in " ".join(env._flags())
-    assert f"{tmp_path}:{GUEST_WORKSPACE}:ro" in env._flags() or \
-           f"{pathlib.Path(tmp_path)}:{GUEST_WORKSPACE}:ro" in env._flags()
-    assert env.cwd == GUEST_WORKSPACE
+def test_node_permissions_can_be_turned_off(stubbed):
+    _, create = created(node_permissions=False)
+    create(cwd="/home/user", timeout=60)
+    assert "--permission" not in Recorder.last.host.argv
 
 
-def test_environment_flags():
-    env = make_env(network=False, mount_workspace=True, workspace="/tmp/ws", workspace_writable=False)
-    flags = env._flags()
-    assert "--no-net" in flags
-    assert f"/tmp/ws:{GUEST_WORKSPACE}:ro" in flags
-
-    env = make_env(network=True, mount_workspace=True, workspace="/tmp/ws", workspace_writable=True)
-    flags = env._flags()
-    assert "--no-net" not in flags
-    assert f"/tmp/ws:{GUEST_WORKSPACE}" in flags, "writable mount must not carry :ro"
-
-    env = make_env(persistent_disk=True)
-    assert "--data" in env._flags()
+def test_workspace_is_only_a_real_host_directory_and_never_root(stubbed):
+    _, create = created()
+    create(cwd="/home/user", timeout=60)                  # a guest path: nothing to mount
+    assert Recorder.last.host.config["mounts"] == []
+    create(cwd="/", timeout=60)
+    assert Recorder.last.host.config["mounts"] == []
+    assert Recorder.last.opened["cwd"] == "/home/user"     # an unmounted host dir means nothing inside
 
 
-def test_host_workspace_cwd_maps_into_the_mount(monkeypatch):
+def test_host_workspace_cwd_maps_into_the_mount(stubbed):
+    workspace = stubbed["tmp"] / "ws"
+    (workspace / "a" / "b").mkdir(parents=True)
+    provider = make_provider()
+    assert provider._guest_cwd(str(workspace / "a" / "b"), str(workspace)) == f"{GUEST_WORKSPACE}/a/b"
+    assert provider._guest_cwd(str(workspace), str(workspace)) == GUEST_WORKSPACE
+    assert provider._guest_cwd("~", "") == "/home/user"
+    assert provider._guest_cwd("proj", "") == "/home/user/proj"
+    assert provider._guest_cwd("/tmp/x", "") == "/tmp/x"
 
 
-    env = make_env(mount_workspace=True, workspace="/Users/me/proj")
-    assert env._guest_path("/Users/me/proj") == GUEST_WORKSPACE
-    assert env._guest_path("/Users/me/proj/src") == f"{GUEST_WORKSPACE}/src"
-    assert env._guest_path("relative") == "/home/user/relative"
-    assert env._guest_path("") == ""
-    # with no mount, host paths are not reachable and must not be silently rewritten
-    env = make_env(mount_workspace=False)
-    assert env._guest_path("/Users/me/proj") == "/Users/me/proj"
+def test_distro_and_image_override_are_validated(stubbed):
+    provider, create = created()
+    assert provider._distro(None) == "debian"
+    assert provider._distro("alpine") == "alpine"
+    with pytest.raises(ValueError, match="not one of"):
+        provider._distro("ubuntu")
+    with pytest.raises(ValueError, match="not one of"):
+        provider._distro("https://example.com/evil.erofs")
+    with pytest.raises(ValueError, match="not a file"):
+        provider._distro("/no/such/image.erofs")
+    assert provider._distro(stubbed["image"]) == stubbed["image"]
 
 
-def test_no_host_filesystem_fast_path():
-    assert UnkernelEnvironment.uses_host_filesystem is False
-    assert UnkernelEnvironment.cleanup_stops_processes is True
+def test_unpinned_version_needs_explicit_trust(stubbed):
+    provider = make_provider(version="9.9.9")
+    with pytest.raises(Exception, match="no recorded hashes"):
+        provider._distro(None)
+    assert provider.check_requirements({}) is False
 
 
-def test_sandbox_dir_resolves_per_call_from_active_profile(monkeypatch, tmp_path):
-    """Two profiles with the same task_id must not share a persistent guest disk."""
-    import os
-    import hermes_constants
-
-    monkeypatch.setattr(provider_module.shutil, "which",
-                        lambda name: "/usr/bin/npx" if name == "npx" else None)
-    prov = UnkernelProvider(
-        get_config=lambda key, default=None: {"version": "9.9.9", "persistent_disk": True}.get(key, default)
-    )
-
-    profile_a = tmp_path / "profiles" / "alpha"
-    profile_b = tmp_path / "profiles" / "beta"
-
-    tok_a = hermes_constants.set_hermes_home_override(profile_a)
-    try:
-        env_a = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
-        flags_a = env_a._flags()
-    finally:
-        hermes_constants.reset_hermes_home_override(tok_a)
-
-    tok_b = hermes_constants.set_hermes_home_override(profile_b)
-    try:
-        env_b = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="default")
-        flags_b = env_b._flags()
-    finally:
-        hermes_constants.reset_hermes_home_override(tok_b)
-
-    assert env_a._sandbox_dir == str(profile_a / "sandboxes" / "unkernel")
-    assert env_b._sandbox_dir == str(profile_b / "sandboxes" / "unkernel")
-    disk_a = flags_a[flags_a.index("--data") + 1]
-    disk_b = flags_b[flags_b.index("--data") + 1]
-    assert disk_a == os.path.join(str(profile_a / "sandboxes" / "unkernel"), "default.img")
-    assert disk_b == os.path.join(str(profile_b / "sandboxes" / "unkernel"), "default.img")
-    assert disk_a != disk_b
-
-
-def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch, tmp_path):
-    import os
-
-    monkeypatch.setattr(provider_module.shutil, "which",
-                        lambda name: "/usr/bin/npx" if name == "npx" else None)
-    custom = tmp_path / "custom-disks"
-    prov = UnkernelProvider(
-        get_config=lambda key, default=None: {
-            "version": "9.9.9",
-            "persistent_disk": True,
-            "sandbox_dir": str(custom),
-        }.get(key, default)
-    )
-    env = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="../escape/task")
-    flags = env._flags()
-    disk = flags[flags.index("--data") + 1]
-    assert os.path.dirname(disk) == str(custom)
-    assert ".." not in os.path.basename(disk)
-
-
-def test_tools_dir_is_mounted_read_only_even_with_a_writable_workspace():
-    env = make_env(mount_workspace=True, workspace="/tmp/ws", workspace_writable=True, tools_dir="/tmp/tools")
-    flags = env._flags()
-    assert f"/tmp/tools:{GUEST_TOOLS}:ro" in flags
-    assert f"/tmp/ws:{GUEST_WORKSPACE}" in flags, "the workspace keeps its own (writable) mode"
-
-    assert not any(GUEST_TOOLS in f for f in make_env()._flags()), "no tools_dir, no tools mount"
-
-
-def test_create_environment_passes_an_existing_tools_dir(tmp_path):
-    tools = tmp_path / "tools"
-    (tools / "bin").mkdir(parents=True)
-    prov = UnkernelProvider(get_config=lambda key, default=None: {
-        "version": "9.9.9", "tools_dir": str(tools)}.get(key, default))
-    env = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="t-tools")
-    assert env._tools_dir == str(tools)
-    assert f"{tools}:{GUEST_TOOLS}:ro" in env._flags()
-
-
-def test_a_missing_tools_dir_fails_closed(tmp_path):
-    """A configured tools_dir that is gone must not boot a guest without it (execute_code would
-    then find no python3 and the cause would be invisible)."""
-    prov = UnkernelProvider(get_config=lambda key, default=None: {
-        "version": "9.9.9", "tools_dir": str(tmp_path / "missing")}.get(key, default))
+def test_a_missing_tools_dir_fails_closed(stubbed):
+    _, create = created(tools_dir=str(stubbed["tmp"] / "missing"))
     with pytest.raises(RuntimeError, match="tools_dir"):
-        prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="t-missing")
+        create(cwd="/home/user", timeout=60)
 
 
-def test_hermes_container_defaults_do_not_override_the_backend(monkeypatch, provider):
-    """Core sends Hermes's Docker-sized defaults to every backend. They must not win: 5120 MiB is over
-    the wasm32 limit (every boot failed) and container_persistent=True would add a data disk."""
-    monkeypatch.setattr(provider_module, "hermes_container_defaults", lambda: {
-        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
-    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t-defaults", container_config={
-        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
-    assert (env._mem_mb, env._cpus, env._persistent) == (512, 2, False), "the backend's own settings"
+def test_persistent_disk_is_per_task_and_its_directory_is_writable(stubbed):
+    sandboxes = stubbed["tmp"] / "sandboxes"
+    _, create = created(persistent_disk=True, sandbox_dir=str(sandboxes))
+    create(cwd="/home/user", timeout=60, task_id="../odd task/id")
+    config = Recorder.last.host.config
+    assert config["data_disk"].startswith(os.path.realpath(sandboxes) + os.sep)
+    assert ".." not in os.path.basename(config["data_disk"]) and "/" not in os.path.basename(config["data_disk"])
+    assert "/data/user" in config["setup"]
+    assert f"--allow-fs-write={os.path.realpath(sandboxes)}" in Recorder.last.host.argv
 
 
-def test_chosen_container_values_still_apply_and_memory_is_capped(monkeypatch, provider):
-    monkeypatch.setattr(provider_module, "hermes_container_defaults", lambda: {
-        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
-    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t-chosen", container_config={
-        "container_memory": 8192, "container_cpu": 3, "container_persistent": False})
-    assert env._mem_mb == provider_module.MAX_MEM_MB, "capped at the wasm32 limit"
-    assert env._cpus == 3 and env._persistent is False
+def test_hermes_container_defaults_do_not_override_the_backend(monkeypatch, stubbed):
+    monkeypatch.setattr(provider_module, "hermes_container_defaults",
+                        lambda: {"container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    _, create = created(mem_mb=1536, cpus=2)
+    create(cwd="/home/user", timeout=60,
+           container_config={"container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    config = Recorder.last.host.config
+    assert config["mem_mb"] == 1536 and config["cpus"] == 2 and config["data_disk"] is None
+
+
+def test_chosen_container_values_still_apply_and_are_capped(monkeypatch, stubbed):
+    monkeypatch.setattr(provider_module, "hermes_container_defaults",
+                        lambda: {"container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    _, create = created()
+    create(cwd="/home/user", timeout=60, container_config={"container_memory": 8192, "container_cpu": 64})
+    config = Recorder.last.host.config
+    assert config["mem_mb"] == provider_module.MAX_MEM_MB and config["cpus"] == provider_module.MAX_CPUS
+
+
+def test_old_node_is_a_connection_error(monkeypatch, stubbed):
+    monkeypatch.setattr(provider_module, "node_major", lambda node: 20)
+    _, create = created()
+    with pytest.raises(Exception, match="Node 24"):
+        create(cwd="/home/user", timeout=60)
+
+
+def test_doctor_rows_report_runtime_pins_files_and_confinement(stubbed):
+    rows = {label: (ok, detail) for ok, label, detail in make_provider().doctor_checks()}
+    assert rows["unkernel runtime"][0] is True
+    assert rows["unkernel version"][0] is True and "recorded" in rows["unkernel version"][1]
+    assert rows["unkernel files (verified)"][0] is True
+    assert rows["unkernel host confinement"][0] is True and "no sockets" in rows["unkernel host confinement"][1]
+
+
+def test_backend_flags_reach_hermes():
+    from unkernel_backend.backend import UnkernelBackend
+    from agent.terminal_env_provider import ScriptBackend
+    assert issubclass(UnkernelBackend, ScriptBackend)
+    assert backend_module.MIN_NODE == 24

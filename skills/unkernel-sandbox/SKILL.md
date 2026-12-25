@@ -53,10 +53,6 @@ x86_64 binary can be run after installing an emulator in the guest (`qemu-x86_64
 community repo, which needs the network), and anything dynamically linked still needs x86_64
 libraries that are not there.
 
-No background-process tooling. `terminal(background=true)` is not implemented here, because this
-environment is duck-typed and has no `start_process` or `exec_prefix`. A shell background job
-(`cmd &`) does keep running inside the guest for as long as the guest lives.
-
 No Bot Desktop or computer-use inside the guest. Those features follow backends that expose streams.
 
 ## How to work in it
@@ -68,15 +64,11 @@ No Bot Desktop or computer-use inside the guest. Those features follow backends 
   and the first Go build another fifteen. Build for `linux/arm64` against the guest's distro, or link
   statically, since a newer glibc's symbol versions can fail on trixie. Keep `:ro` on a source tree;
   without it the guest writes straight into that host directory.
-- Prefer a writable mount to the console for results: one file per case, read on the host afterwards.
-  The console wants a sentinel on the same line as each command, because a second line is echoed but
-  not executed, and a single command waiting on a prompt stalls the run until its timeout.
-- `cd` persists between commands and `export` does not, since each command runs in its own subshell
-  (that is what stops an `exit` from killing the console). To carry a value forward, write a file or
-  prefix the command with `VAR=value`.
-- Installing packages needs the network on, and the console runs as `user` (uid 1000), so installs
+- `cd` and `export` carry from one command to the next, as on any other backend, and
+  `terminal(background=true)` works: the job runs in the guest for as long as the guest lives.
+- Installing packages needs the network on, and commands run as `user` (uid 1000), so installs
   need elevated privileges inside the guest: Alpine's `apk` and Debian's `apt-get` both work that way,
   and the elevation is passwordless. That root is the guest's, never the host's.
-- A command that hangs is killed at the per-command timeout and the guest is restarted, so the next
-  command transparently boots a fresh one.
-- Output floods are capped at 8 MiB and marked `[output truncated at 8 MiB]`.
+- A command that hangs is killed at its timeout, with its child processes; the guest, its files and
+  background jobs stay. If the guest itself dies, the next command boots a fresh one and says so.
+- Hermes's terminal needs bash, so use the Debian image (the default); Alpine has none.

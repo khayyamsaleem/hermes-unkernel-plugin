@@ -17,9 +17,9 @@ if _HERE not in sys.path:
 
 from unkernel_backend import (  # noqa: E402,F401
     DEFAULT_VERSION,
-    UnkernelEnvironment,
+    UnkernelBackend,
     UnkernelProvider,
     register,
 )
 
-__all__ = ["DEFAULT_VERSION", "UnkernelEnvironment", "UnkernelProvider", "register"]
+__all__ = ["DEFAULT_VERSION", "UnkernelBackend", "UnkernelProvider", "register"]

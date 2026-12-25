@@ -28,7 +28,7 @@ import _bootstrap  # noqa: E402
 _bootstrap.load()
 
 from unkernel_backend.provider import DEFAULT_VERSION, UnkernelProvider  # noqa: E402
-from unkernel_backend.unkernel_env import GUEST_WORKSPACE  # noqa: E402
+from unkernel_backend.backend import GUEST_WORKSPACE  # noqa: E402
 
 NPX = os.environ.get("UNKERNEL_NPX", "npx")
 FINDINGS: list[dict] = []
