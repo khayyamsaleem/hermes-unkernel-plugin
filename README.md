@@ -235,6 +235,12 @@ or as `UNKERNEL_*` in the environment.
 | `sandbox_dir` | `""` (active profile's `sandboxes/unkernel`) | Where those disks live; resolved per call from `hermes_constants.get_hermes_home()` when empty |
 | `tools_dir` | `""` | Host directory mounted read-only at `/opt/tools`, its `bin/` linked onto PATH at boot. A configured directory that is missing fails environment creation |
 
+Hermes also hands every backend its generic `terminal.container_memory`, `container_cpu` and
+`container_persistent`. A value there overrides `mem_mb`, `cpus` and `persistent_disk` only when it
+differs from Hermes's own default (5120, 1, `true`, sized for Docker), because core sends those
+defaults whether or not anyone set them. Memory is capped at 4096 MiB, the most a wasm32 kernel can
+address.
+
 ## Disclosure
 
 - No credentials, tokens or accounts. The plugin declares no `requires_env`.

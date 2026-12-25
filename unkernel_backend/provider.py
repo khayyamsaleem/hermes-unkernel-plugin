@@ -35,6 +35,26 @@ _SETTINGS = {
     "tools_dir": "",
 }
 
+#: unkernel's kernel is wasm32: its memory is one WebAssembly.Memory, at most 4 GiB. Asking for more
+#: fails the boot ("more than 4 GiB needs the wasm64 (memory64) kernel"), so requests are capped here.
+MAX_MEM_MB = 4096
+
+_CONTAINER_KEYS = ("container_memory", "container_cpu", "container_persistent")
+
+
+def hermes_container_defaults() -> dict[str, Any]:
+    """Hermes's own ``terminal.container_*`` defaults, sized for Docker (5120 MiB, persistent).
+
+    Core hands these to every backend in ``container_config`` whether or not anyone set them, so a
+    value equal to its default says nothing about what the caller wants.
+    """
+    try:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        terminal = DEFAULT_CONFIG.get("terminal") or {}
+        return {key: terminal[key] for key in _CONTAINER_KEYS if key in terminal}
+    except Exception:
+        return {}
+
 
 def default_sandbox_dir() -> str:
     """Resolve the default persistent-disk directory per call from the active Hermes profile."""
@@ -250,9 +270,29 @@ class UnkernelProvider(TerminalEnvironmentProvider):
                 f"on PATH. Install Node, or `npm i -g unkernel` and set "
                 f"`terminal.unkernel_version` to \"\" to use that copy. {INSTALL_URL}")
         config = container_config or {}
-        mem_mb = config.get("container_memory") or self._int("mem_mb")
-        cpus = config.get("container_cpu") or self._int("cpus")
-        persistent = bool(config.get("container_persistent", self._bool("persistent_disk")))
+        hermes_defaults = hermes_container_defaults()
+
+        def chosen(key: str) -> Any:
+            """A container_config value someone chose (a batch run, or a changed terminal.container_*).
+
+            Core fills container_config from Hermes's Docker-sized defaults for every backend; letting
+            those through booted 5120 MiB guests (over the wasm32 limit, so every boot failed) with a
+            persistent disk this backend documents as off.
+            """
+            value = config.get(key)
+            if value is None or (key in hermes_defaults and value == hermes_defaults[key]):
+                return None
+            return value
+
+        mem_mb = int(chosen("container_memory") or self._int("mem_mb"))
+        if mem_mb > MAX_MEM_MB:
+            logger.warning("unkernel: %s MiB requested, capped at %s MiB (the wasm32 kernel's limit)",
+                           mem_mb, MAX_MEM_MB)
+            mem_mb = MAX_MEM_MB
+        cpus = chosen("container_cpu") or self._int("cpus")
+        persistent_choice = chosen("container_persistent")
+        persistent = (bool(persistent_choice) if persistent_choice is not None
+                      else self._bool("persistent_disk"))
         if image:  # a batch run handing this task its own guest image
             distro = image
         else:

@@ -222,3 +222,22 @@ def test_a_missing_tools_dir_fails_closed(tmp_path):
         "version": "9.9.9", "tools_dir": str(tmp_path / "missing")}.get(key, default))
     with pytest.raises(RuntimeError, match="tools_dir"):
         prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="t-missing")
+
+
+def test_hermes_container_defaults_do_not_override_the_backend(monkeypatch, provider):
+    """Core sends Hermes's Docker-sized defaults to every backend. They must not win: 5120 MiB is over
+    the wasm32 limit (every boot failed) and container_persistent=True would add a data disk."""
+    monkeypatch.setattr(provider_module, "hermes_container_defaults", lambda: {
+        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t-defaults", container_config={
+        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    assert (env._mem_mb, env._cpus, env._persistent) == (512, 2, False), "the backend's own settings"
+
+
+def test_chosen_container_values_still_apply_and_memory_is_capped(monkeypatch, provider):
+    monkeypatch.setattr(provider_module, "hermes_container_defaults", lambda: {
+        "container_memory": 5120, "container_cpu": 1, "container_persistent": True})
+    env = provider.create_environment(cwd="/home/user", timeout=60, task_id="t-chosen", container_config={
+        "container_memory": 8192, "container_cpu": 3, "container_persistent": False})
+    assert env._mem_mb == provider_module.MAX_MEM_MB, "capped at the wasm32 limit"
+    assert env._cpus == 3 and env._persistent is False
