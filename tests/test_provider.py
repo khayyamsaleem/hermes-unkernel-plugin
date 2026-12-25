@@ -219,8 +219,13 @@ def test_host_paths_map_into_the_workspace_by_whole_components():
     assert guest_path("/srv/ws-other", "/srv/ws") is None and guest_path("/srv/ws", "") is None
     assert _guest_cwd("/srv/ws/a", "/srv/ws") == f"{GUEST_WORKSPACE}/a"
     assert _guest_cwd("/home/user", "/srv/ws") == GUEST_WORKSPACE
-    assert _guest_cwd("/tmp/x", "") == "/tmp/x"
+    assert _guest_cwd("/tmp", "") == "/tmp" and _guest_cwd("/tmp/no-such-dir", "") == "/tmp/no-such-dir"
     assert _guest_cwd("/home/username", "") == "/home/user"      # not under /home/user
+
+
+def test_an_unmounted_host_directory_under_tmp_is_not_a_guest_path(monkeypatch):
+    monkeypatch.setattr(provider_module.os.path, "isdir", lambda path: path == "/tmp/project")
+    assert _guest_cwd("/tmp/project", "") == "/home/user"
 
 
 def test_a_command_given_a_host_path_starts_in_its_guest_path():

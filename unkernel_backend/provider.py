@@ -119,7 +119,9 @@ def _guest_cwd(cwd: str, workspace: str) -> str:
         return mapped
     if workspace and cwd in ("", "~", GUEST_HOME):  # Hermes's default for this backend, not a choice
         return GUEST_WORKSPACE
-    return cwd if any(under(cwd, root) for root in _GUEST_ROOTS) else GUEST_HOME
+    if cwd in _GUEST_ROOTS or (any(under(cwd, root) for root in _GUEST_ROOTS) and not os.path.isdir(cwd)):
+        return cwd
+    return GUEST_HOME  # including a host directory under /tmp that is not mounted
 
 
 class UnkernelProvider(TerminalEnvironmentProvider):
