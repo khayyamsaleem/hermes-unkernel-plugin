@@ -250,3 +250,30 @@ def test_a_command_too_long_for_one_console_line_is_staged_and_sourced(env, monk
     assert result["returncode"] == 0, result
     assert all(len(line) <= env_module.MAX_CONSOLE_LINE for line in lines), "no line over the limit"
     assert ". /tmp/.unk_stdin_" in lines[-1].decode(), "the last line sources the staged command"
+
+
+def test_concurrent_callers_each_get_their_own_result(env):
+    """execute_code's remote kernel polls two things from two threads on one environment.
+
+    A slow command and a quick one sent while it runs: the console answers both back to back, so
+    without serialization one caller's _take() swallows the other's end marker and it times out.
+    """
+    import threading
+
+    env.ensure_started()
+    for round_ in range(5):
+        results = {}
+
+        def call(name, command, timeout):
+            results[name] = env.execute(command, timeout=timeout)
+
+        slow = threading.Thread(target=call, args=("slow", "echo FAKE:out=slow FAKE:sleep=0.3", 10))
+        slow.start()
+        time.sleep(0.1)
+        quick = threading.Thread(target=call, args=("quick", "echo FAKE:out=quick", 3))
+        quick.start()
+        slow.join(15)
+        quick.join(15)
+        for name in ("slow", "quick"):
+            assert results[name]["returncode"] == 0, (round_, name, results[name])
+            assert results[name]["output"].strip() == name, (round_, name, results[name])

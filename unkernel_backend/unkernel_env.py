@@ -170,6 +170,12 @@ class UnkernelEnvironment:
         self._tail = ""
         self._truncated = False
         self._lock = threading.Lock()
+        # One command at a time on the console. Hermes calls execute() from several threads on one
+        # environment (execute_code's kernel polls its cell result and its RPC directory at once);
+        # unserialized, one caller's _take() swallowed another's end marker, the victim timed out
+        # and the guest restart took every other caller down with it. Re-entrant: execute() holds
+        # it across ensure_started, stdin staging and the command itself.
+        self._console = threading.RLock()
         atexit.register(self.cleanup)
 
     # ---- helpers ---------------------------------------------------------
@@ -311,16 +317,17 @@ class UnkernelEnvironment:
         ``stdin_data`` becomes the command's stdin. Hermes ships every file this way
         (``base64 -d > path``), execute_code's scripts and RPC replies included.
         """
-        try:
-            self.ensure_started()
-        except Exception as exc:
-            return _result(f"unkernel: {exc}", 125)
-        stdin_path = None
-        if stdin_data is not None:
-            stdin_path, failure = self._stage_stdin(stdin_data, timeout)
-            if failure is not None:
-                return failure
-        return self._run(command, cwd=cwd, timeout=timeout, stdin_path=stdin_path)
+        with self._console:
+            try:
+                self.ensure_started()
+            except Exception as exc:
+                return _result(f"unkernel: {exc}", 125)
+            stdin_path = None
+            if stdin_data is not None:
+                stdin_path, failure = self._stage_stdin(stdin_data, timeout)
+                if failure is not None:
+                    return failure
+            return self._run(command, cwd=cwd, timeout=timeout, stdin_path=stdin_path)
 
     def _stage_stdin(self, data: str | bytes, timeout: int | None) -> tuple[str | None, dict | None]:
         """Copy *data* to an owner-only guest temp file in short base64 chunks; ``(path, None)``.
