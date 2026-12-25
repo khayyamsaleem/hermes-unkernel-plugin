@@ -155,3 +155,35 @@ def test_ensure_started_passes_minimal_env_to_popen(monkeypatch):
     assert captured["env"].get("HTTPS_PROXY") == "http://proxy.local:8080"
     assert "OPENAI_API_KEY" not in captured["env"]
     assert "NPM_TOKEN" not in captured["env"]
+
+
+def test_boot_links_tools_bin_onto_path(monkeypatch):
+    """With tools_dir set, boot waits for /opt/tools/bin and links each entry into ~/.local/bin."""
+    env = make_env(tools_dir="/tmp/tools")
+    sent = []
+    real_run = env._run
+
+    def recording_run(command, *args, **kwargs):
+        sent.append(command)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(env, "_run", recording_run)
+    try:
+        env.ensure_started()
+    finally:
+        env.cleanup()
+    link = [c for c in sent if "ln -sf" in c]
+    assert len(link) == 1, sent
+    assert "/opt/tools/bin" in link[0] and "~/.local/bin" in link[0]
+
+
+def test_boot_without_tools_dir_links_nothing(monkeypatch):
+    env = make_env()
+    sent = []
+    real_run = env._run
+    monkeypatch.setattr(env, "_run", lambda c, *a, **k: (sent.append(c), real_run(c, *a, **k))[1])
+    try:
+        env.ensure_started()
+    finally:
+        env.cleanup()
+    assert not any("ln -sf" in c for c in sent)

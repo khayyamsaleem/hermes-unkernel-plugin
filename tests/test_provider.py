@@ -9,7 +9,7 @@ import pytest
 from _helpers import make_env  # noqa: F401
 from unkernel_backend.provider import UnkernelProvider
 from unkernel_backend import provider as provider_module
-from unkernel_backend.unkernel_env import GUEST_WORKSPACE, UnkernelEnvironment
+from unkernel_backend.unkernel_env import GUEST_TOOLS, GUEST_WORKSPACE, UnkernelEnvironment
 
 
 def test_identity_and_classification(provider):
@@ -194,3 +194,31 @@ def test_sandbox_dir_honors_explicit_override_and_sanitizes_task_id(monkeypatch,
     disk = flags[flags.index("--data") + 1]
     assert os.path.dirname(disk) == str(custom)
     assert ".." not in os.path.basename(disk)
+
+
+def test_tools_dir_is_mounted_read_only_even_with_a_writable_workspace():
+    env = make_env(mount_workspace=True, workspace="/tmp/ws", workspace_writable=True, tools_dir="/tmp/tools")
+    flags = env._flags()
+    assert f"/tmp/tools:{GUEST_TOOLS}:ro" in flags
+    assert f"/tmp/ws:{GUEST_WORKSPACE}" in flags, "the workspace keeps its own (writable) mode"
+
+    assert not any(GUEST_TOOLS in f for f in make_env()._flags()), "no tools_dir, no tools mount"
+
+
+def test_create_environment_passes_an_existing_tools_dir(tmp_path):
+    tools = tmp_path / "tools"
+    (tools / "bin").mkdir(parents=True)
+    prov = UnkernelProvider(get_config=lambda key, default=None: {
+        "version": "9.9.9", "tools_dir": str(tools)}.get(key, default))
+    env = prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="t-tools")
+    assert env._tools_dir == str(tools)
+    assert f"{tools}:{GUEST_TOOLS}:ro" in env._flags()
+
+
+def test_a_missing_tools_dir_fails_closed(tmp_path):
+    """A configured tools_dir that is gone must not boot a guest without it (execute_code would
+    then find no python3 and the cause would be invisible)."""
+    prov = UnkernelProvider(get_config=lambda key, default=None: {
+        "version": "9.9.9", "tools_dir": str(tmp_path / "missing")}.get(key, default))
+    with pytest.raises(RuntimeError, match="tools_dir"):
+        prov.create_environment(cwd=str(tmp_path), timeout=60, task_id="t-missing")

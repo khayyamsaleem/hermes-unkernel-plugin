@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GUEST_HOME = "/home/user"
 GUEST_WORKSPACE = "/work"
+#: Where ``tools_dir`` is mounted (always read-only). Its ``bin/`` is linked into ``~/.local/bin``, which
+#: is on the guest's default PATH, so the tools are found without an ``export`` (exports do not
+#: survive between commands here).
+GUEST_TOOLS = "/opt/tools"
 PROMPT = "⇒"
 READY_TIMEOUT = 120.0
 #: An output flood (a binary dump, `seq 1 10000000`) must not grow the host process unbounded.
@@ -129,7 +133,7 @@ class UnkernelEnvironment:
 
     def __init__(self, *, argv, cwd, timeout, task_id, distro, mem_mb, cpus, network,
                  mount_workspace, workspace_writable, persistent_disk, workspace,
-                 sandbox_dir, **_ignored):
+                 sandbox_dir, tools_dir="", **_ignored):
         self._argv = list(argv)
         self._home = DEFAULT_GUEST_HOME
         self.timeout = int(timeout or 120)
@@ -145,6 +149,7 @@ class UnkernelEnvironment:
         # the CLI as its repr and the mount would silently not happen.
         self._workspace = os.fspath(workspace) if workspace else ""
         self._sandbox_dir = os.fspath(sandbox_dir) if sandbox_dir else ""
+        self._tools_dir = os.fspath(tools_dir) if tools_dir else ""
         # after the mount settings: _guest_path() maps the host workspace onto /work
         self.cwd = self._guest_path(os.fspath(cwd) if cwd else "") or self._home
         self._proc: subprocess.Popen | None = None
@@ -174,6 +179,10 @@ class UnkernelEnvironment:
         if self._mount:
             mode = "" if self._writable else ":ro"
             flags += ["--mount", f"{self._workspace}:{GUEST_WORKSPACE}{mode}"]
+        if self._tools_dir:
+            # Read-only regardless of workspace_writable: these are prebuilt payloads (an aarch64
+            # Python, static binaries), never a place for the guest to write.
+            flags += ["--mount", f"{self._tools_dir}:{GUEST_TOOLS}:ro"]
         if self._persistent:
             if not self._sandbox_dir:
                 raise ValueError("persistent_disk=True requires a non-empty sandbox_dir")
@@ -209,6 +218,16 @@ class UnkernelEnvironment:
             self._run(
                 f"i=0; while [ ! -d {shlex.quote(GUEST_WORKSPACE)} ] && [ $i -lt 50 ]; "
                 "do sleep 0.1; i=$((i+1)); done",
+                timeout=10,
+            )
+        if self._tools_dir:
+            # Same async 9p mount as /work. Wait for its bin/ (the documented layout), then link
+            # each entry onto PATH. A tools_dir without bin/ simply adds nothing to PATH.
+            bin_dir = shlex.quote(posixpath.join(GUEST_TOOLS, "bin"))
+            self._run(
+                f"i=0; while [ ! -d {bin_dir} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
+                f"mkdir -p ~/.local/bin && for f in {bin_dir}/*; do "
+                '[ -e "$f" ] && ln -sf "$f" ~/.local/bin/; done; true',
                 timeout=10,
             )
         if self._persistent:

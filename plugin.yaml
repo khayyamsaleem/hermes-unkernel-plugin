@@ -83,3 +83,12 @@ config_schema:
     description: >
       Where persistent data disks are kept. Empty (default) resolves per call from the active
       Hermes profile (<hermes_home>/sandboxes/unkernel).
+  tools_dir:
+    type: str
+    default: ""
+    label: Tools directory
+    description: >
+      A host directory of prebuilt aarch64 payloads, mounted read-only at /opt/tools. Everything in
+      its bin/ is linked into ~/.local/bin at boot, so it is on PATH. This is how execute_code gets a
+      python3 without turning the guest network on. Empty (default) mounts nothing. A configured
+      directory that does not exist fails environment creation rather than booting without it.

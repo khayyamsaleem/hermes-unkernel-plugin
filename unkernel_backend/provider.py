@@ -32,6 +32,7 @@ _SETTINGS = {
     "workspace_writable": False,
     "persistent_disk": False,
     "sandbox_dir": "",
+    "tools_dir": "",
 }
 
 
@@ -266,11 +267,20 @@ class UnkernelProvider(TerminalEnvironmentProvider):
         configured_sandbox_dir = str(self._cfg("sandbox_dir") or "").strip()
         sandbox_dir = (os.path.expanduser(configured_sandbox_dir) if configured_sandbox_dir
                        else default_sandbox_dir())
+        # A configured tools_dir that is missing is an error, not "boot without tools": a caller
+        # that relies on it (execute_code needs python3 from it) must not silently get less.
+        tools_dir = str(self._cfg("tools_dir") or "").strip()
+        if tools_dir:
+            tools_dir = os.path.expanduser(tools_dir)
+            if not os.path.isdir(tools_dir):
+                raise RuntimeError(
+                    f"unkernel tools_dir {tools_dir!r} does not exist or is not a directory. "
+                    "Build it first, or unset `tools_dir`.")
         return UnkernelEnvironment(
             argv=argv, cwd=cwd, timeout=timeout, task_id=task_id,
             distro=distro, mem_mb=int(mem_mb), cpus=int(cpus), network=self._bool("network"),
             mount_workspace=self._bool("mount_workspace"),
             workspace_writable=self._bool("workspace_writable"),
             persistent_disk=persistent, workspace=mount_source,
-            sandbox_dir=sandbox_dir,
+            sandbox_dir=sandbox_dir, tools_dir=tools_dir,
         )

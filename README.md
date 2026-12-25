@@ -164,6 +164,36 @@ silences the run until its timeout. The CLI takes a `--mount` per directory, so 
 tree next to a read-write results directory works there. This backend has the single `/work` mount,
 writable only when `workspace_writable` is on, which re-arms dangerous-command approvals.
 
+### `tools_dir`: payloads on PATH, with the network still off
+
+`tools_dir` is the backend's second mount: a host directory mounted read-only at `/opt/tools`, whatever
+`workspace_writable` says. At boot, everything in its `bin/` is linked into `~/.local/bin`, which is
+already on the guest's PATH, so the tools are found with no `export` (exports do not survive between
+commands here). A configured `tools_dir` that does not exist fails environment creation, so a guest
+never boots silently without it.
+
+This is how `execute_code` gets a `python3` in an offline guest: neither image ships one, and
+`execute_code` needs it on PATH. A standalone aarch64 build from
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone) runs as is on the
+Debian image (it links against glibc, so not on Alpine), and wheels can be cross-installed from any
+host with pip:
+
+```bash
+mkdir -p tools/bin
+curl -fsSL "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-unknown-linux-gnu-install_only.tar.gz" \
+  | tar -xz -C tools                      # check the release's sha256 first
+printf '#!/bin/sh\nexec /opt/tools/python/bin/python3 "$@"\n' > tools/bin/python3 && chmod 755 tools/bin/python3
+pip install --target tools/python/lib/python3.13/site-packages --only-binary=:all: \
+  --platform manylinux_2_28_aarch64 --platform manylinux2014_aarch64 --python-version 3.13 \
+  numpy sympy
+hermes config set terminal.unkernel_distro debian
+hermes config set terminal.unkernel_tools_dir "$PWD/tools"
+```
+
+Measured on a Ryzen 5 5600X, Debian guest, `--cpus 2 --mem 2048`, Node 26: `python3` starts in under a
+second, `import numpy` plus a small sum takes about 6 s, a `sympy.factor` about 2 s, and
+`touch /opt/tools/x` fails with `Read-only file system`.
+
 ## When this is the wrong backend
 
 The guest cannot do everything, so the plugin says so in three places: the environment description the
@@ -203,6 +233,7 @@ or as `UNKERNEL_*` in the environment.
 | `workspace_writable` | `false` | Read-write mount. Turning it on also turns dangerous-command approvals back on |
 | `persistent_disk` | `false` | Per-task 4 GiB disk under `sandbox_dir`, with a durable `/data/user` |
 | `sandbox_dir` | `""` (active profile's `sandboxes/unkernel`) | Where those disks live; resolved per call from `hermes_constants.get_hermes_home()` when empty |
+| `tools_dir` | `""` | Host directory mounted read-only at `/opt/tools`, its `bin/` linked onto PATH at boot. A configured directory that is missing fails environment creation |
 
 ## Disclosure
 
