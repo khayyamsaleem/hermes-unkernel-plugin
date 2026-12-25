@@ -49,6 +49,13 @@ TAIL_WINDOW = 64 * 1024
 TRUNCATION_NOTE = "\n[output truncated at 8 MiB]"
 
 #: Kernel log lines (`[  0.123456] …`) and the launcher's own `[host] …` chatter are not output.
+
+def _result(output: str, code: int) -> dict:
+    """A command result. Hermes core reads ``returncode`` (a missing one counts as 0 in the terminal
+    tool and as a failure in execute_code's checked setup steps); ``exit_code`` is kept for older
+    callers and for this package's own tests."""
+    return {"output": output, "returncode": code, "exit_code": code}
+
 _NOISE = re.compile(r"^(\[\s*\d+\.\d+\]|\[host\])\s")
 
 #: Explicit allowlist for the Node/npx child process so Hermes's API keys and auth tokens never
@@ -292,11 +299,11 @@ class UnkernelEnvironment:
     # ---- the contract ----------------------------------------------------
 
     def execute(self, command: str, cwd: str = "", timeout: int | None = None, **kwargs) -> dict:
-        """Run *command* in the resident guest and return ``{"output", "exit_code"}``."""
+        """Run *command* in the resident guest and return ``{"output", "returncode", "exit_code"}``."""
         try:
             self.ensure_started()
         except Exception as exc:
-            return {"output": f"unkernel: {exc}", "exit_code": 125}
+            return _result(f"unkernel: {exc}", 125)
         return self._run(command, cwd=cwd, timeout=timeout)
 
     def _run(self, command: str, cwd: str = "", timeout: int | None = None) -> dict:
@@ -315,8 +322,8 @@ class UnkernelEnvironment:
             self._proc.stdin.flush()
         except (BrokenPipeError, OSError, AttributeError) as exc:
             self._kill()
-            return {"output": f"unkernel: guest process died ({exc}); it will be restarted "
-                              "on the next command", "exit_code": 137}
+            return _result(f"unkernel: guest process died ({exc}); it will be restarted "
+                           "on the next command", 137)
 
         if not self._wait_for(end, float(timeout or self.timeout)):
             text, tail, truncated = self._take()
@@ -325,8 +332,8 @@ class UnkernelEnvironment:
             note = ("\n[the guest exited while the command was running; it will be restarted]"
                     if dead else
                     "\n[command exceeded its timeout; the guest was restarted]")
-            return {"output": _clean(text + tail) + note + (TRUNCATION_NOTE if truncated else ""),
-                    "exit_code": 137 if dead else 124}
+            return _result(_clean(text + tail) + note + (TRUNCATION_NOTE if truncated else ""),
+                           137 if dead else 124)
 
         text, tail, truncated = self._take()
         body = text.split(begin, 1)[-1]
@@ -353,7 +360,7 @@ class UnkernelEnvironment:
         output = _clean(head)
         if truncated:
             output += TRUNCATION_NOTE
-        return {"output": output, "exit_code": int(match.group(1)) if match else 0}
+        return _result(output, int(match.group(1)) if match else 0)
 
     def get_temp_dir(self) -> str:
         return "/tmp"

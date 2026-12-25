@@ -187,3 +187,12 @@ def test_boot_without_tools_dir_links_nothing(monkeypatch):
     finally:
         env.cleanup()
     assert not any("ln -sf" in c for c in sent)
+
+
+def test_results_carry_returncode_for_hermes_core(env):
+    """Core reads ``returncode``: without it the terminal tool reported every command as exit 0 and
+    execute_code's checked setup steps (mkdir of its sandbox dir) all failed."""
+    ok = env.execute("echo FAKE:code=0")
+    bad = env.execute("echo FAKE:code=3")
+    assert ok["returncode"] == ok["exit_code"] == 0
+    assert bad["returncode"] == bad["exit_code"] == 3
