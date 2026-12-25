@@ -87,6 +87,9 @@ def _download(url: str, dest: str) -> None:
     try:
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as r:  # noqa: S310
             shutil.copyfileobj(r, out, 1 << 20)
+        # mkstemp makes the file owner-only; these are public files another uid may serve (a
+        # builder prepares assets_dir for the bot to read).
+        os.chmod(part, 0o644)
         os.replace(part, dest)
     except BaseException:
         try:

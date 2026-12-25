@@ -119,3 +119,21 @@ def test_the_default_version_is_pinned():
     pins = assets.PINS[next(iter(assets.PINS))]
     assert pins["package"].startswith("sha512-")
     assert set(pins["distros"]) == {"alpine", "debian"}
+
+
+def test_downloads_are_readable_by_another_uid(tmp_path, monkeypatch):
+    """A builder prepares assets_dir as one uid and the bot reads it as another."""
+    import http.server, threading, functools
+    (tmp_path / "srv").mkdir()
+    (tmp_path / "srv" / "file.bin").write_bytes(b"data")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path / "srv"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        dest = tmp_path / "out" / "file.bin"
+        os.makedirs(dest.parent)
+        assets._download(f"http://127.0.0.1:{server.server_port}/file.bin", str(dest))
+        assert dest.read_bytes() == b"data"
+        assert dest.stat().st_mode & 0o777 == 0o644
+    finally:
+        server.shutdown()
